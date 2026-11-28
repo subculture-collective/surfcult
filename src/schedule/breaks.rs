@@ -2,6 +2,8 @@
 //! See "Breaks" in the module docs of `schedule` for the rules.
 
 use std::collections::{HashMap, HashSet};
+use std::iter::Chain;
+use std::ops::Range;
 use std::time::Duration;
 
 use super::rng::{self, SplitMix64};
@@ -179,6 +181,10 @@ pub(super) fn cut_points(item: &MediaItem, every_ms: u64) -> Vec<u64> {
 /// repeat the shuffle of a pool walked from the same seed.
 const DRAW_SALT: u64 = 0x5EED_B7EA_4D3A_0001;
 
+/// A pool's walk: two runs of indexes for a rotation in order, or a shuffled
+/// list.
+type Walk = Chain<Chain<Range<usize>, Range<usize>>, std::vec::IntoIter<usize>>;
+
 /// An interlude's pools as indexes into [`Rotations`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Drawn {
@@ -187,8 +193,17 @@ pub(super) struct Drawn {
     close: Option<usize>,
 }
 
+/// One change to the airings, kept so [`Rotations::rewind`] can undo it:
+/// the airing at `at_ms` of clip `clip` in pool `pool`.
+struct Change {
+    pool: usize,
+    clip: usize,
+    at_ms: i64,
+    /// Whether the airing was recorded; otherwise it was forgotten.
+    added: bool,
+}
+
 /// One pool's rotation and its clips' airings.
-#[derive(Clone)]
 struct PoolState<'a> {
     name: &'a str,
     order: Order,
@@ -204,12 +219,14 @@ struct PoolState<'a> {
 /// carries each pool's rotation and each clip's airings from one draw to the
 /// next. Every clip the channel airs, whatever placed it, is recorded in each
 /// pool that holds it, as the stored history the next run reads holds it.
-#[derive(Clone)]
 pub(super) struct Rotations<'a> {
     channel: u32,
     pools: Vec<PoolState<'a>>,
     /// Where each clip id is: pool and clip indexes.
     by_id: HashMap<MediaId, Vec<(usize, usize)>>,
+    /// The changes to the airings since [`Rotations::mark`], oldest first;
+    /// `None` when nothing may need to be undone.
+    journal: Option<Vec<Change>>,
 }
 
 impl<'a> Rotations<'a> {
@@ -226,6 +243,7 @@ impl<'a> Rotations<'a> {
             channel,
             pools: Vec::new(),
             by_id: HashMap::new(),
+            journal: None,
         };
         for pool in pools {
             if rotations.pools.iter().any(|state| state.name == pool.name) {
@@ -281,6 +299,14 @@ impl<'a> Rotations<'a> {
             let i = starts.partition_point(|&at| at < at_ms);
             if starts.get(i) != Some(&at_ms) {
                 starts.insert(i, at_ms);
+                if let Some(journal) = &mut self.journal {
+                    journal.push(Change {
+                        pool: p,
+                        clip: c,
+                        at_ms,
+                        added: true,
+                    });
+                }
             }
         }
     }
@@ -289,9 +315,42 @@ impl<'a> Rotations<'a> {
     /// off by the end of a block, which never play. Each rotation then
     /// continues after the newest clip that was kept.
     pub(super) fn forget_from(&mut self, dropped_from: i64) {
-        for starts in self.pools.iter_mut().flat_map(|pool| &mut pool.aired) {
-            while starts.last().is_some_and(|&at| at >= dropped_from) {
-                starts.pop();
+        for (p, pool) in self.pools.iter_mut().enumerate() {
+            for (c, starts) in pool.aired.iter_mut().enumerate() {
+                while let Some(at_ms) = starts.pop_if(|at| *at >= dropped_from) {
+                    if let Some(journal) = &mut self.journal {
+                        journal.push(Change {
+                            pool: p,
+                            clip: c,
+                            at_ms,
+                            added: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Starts noting what changes, so [`rewind`](Self::rewind) can put the
+    /// airings back as they are now. An earlier mark is dropped. The
+    /// airings are the only state a draw changes.
+    pub(super) fn mark(&mut self) {
+        match &mut self.journal {
+            Some(journal) => journal.clear(),
+            None => self.journal = Some(Vec::new()),
+        }
+    }
+
+    /// Undoes every change since the last [`mark`](Self::mark), newest
+    /// first, and stops noting them.
+    pub(super) fn rewind(&mut self) {
+        for change in self.journal.take().into_iter().flatten().rev() {
+            let starts = &mut self.pools[change.pool].aired[change.clip];
+            let i = starts.partition_point(|&at| at < change.at_ms);
+            if change.added {
+                starts.remove(i);
+            } else {
+                starts.insert(i, change.at_ms);
             }
         }
     }
@@ -374,7 +433,7 @@ impl<'a> Rotations<'a> {
     ) -> (Vec<Piece>, Option<u64>) {
         let mut pieces = Vec::new();
         let mut at = start_ms;
-        let mut walks: Vec<Option<std::vec::IntoIter<usize>>> = vec![None; pools.len()];
+        let mut walks: Vec<Option<Walk>> = vec![None; pools.len()];
         let mut live: Vec<usize> = (0..pools.len()).collect();
         let mut rng = SplitMix64::new(rng::seed(self.channel, start_ms) ^ DRAW_SALT);
         while !live.is_empty() {
@@ -392,7 +451,7 @@ impl<'a> Rotations<'a> {
                     .unwrap_or(0)
             };
             let (p, _) = pools[live[k]];
-            let walk = walks[live[k]].get_or_insert_with(|| self.walk(p, start_ms).into_iter());
+            let walk = walks[live[k]].get_or_insert_with(|| self.walk(p, start_ms));
             let pool = &self.pools[p];
             let found = walk.find(|&c| {
                 let (id, ms) = &pool.clips[c];
@@ -426,7 +485,7 @@ impl<'a> Rotations<'a> {
         used: &HashSet<MediaId>,
     ) -> Option<usize> {
         let pool = &self.pools[p];
-        self.walk(p, walk_ms).into_iter().find(|&c| {
+        self.walk(p, walk_ms).find(|&c| {
             let (id, ms) = &pool.clips[c];
             left.is_none_or(|left| *ms <= left) && !self.cooling(p, c, at_ms) && !used.contains(id)
         })
@@ -459,13 +518,13 @@ impl<'a> Rotations<'a> {
     }
 
     /// The indexes into pool `p`'s clips a draw that starts at `start_ms`
-    /// tries, in order, each once.
+    /// tries, in order, each once. Only a shuffle needs a list of them.
     ///
     /// With `order` the walk starts after the pool's newest airing, or at the
     /// first clip if that started more than [`ROTATION_MEMORY_MS`] before
     /// `start_ms`. With `shuffle` it follows an order drawn from the channel
     /// and `start_ms`.
-    fn walk(&self, p: usize, start_ms: i64) -> Vec<usize> {
+    fn walk(&self, p: usize, start_ms: i64) -> Walk {
         let n = self.pools[p].clips.len();
         match self.pools[p].order {
             Order::Order => {
@@ -473,7 +532,9 @@ impl<'a> Rotations<'a> {
                     Some((c, at)) if start_ms.saturating_sub(at) <= ROTATION_MEMORY_MS => c + 1,
                     _ => 0,
                 };
-                (0..n).map(|step| (first + step) % n).collect()
+                // `first` is at most `n`; an empty pool walks nothing.
+                let first = first % n.max(1);
+                (first..n).chain(0..first).chain(Vec::new())
             }
             Order::Shuffle => {
                 // Fisher-Yates, seeded only by the channel and the draw's
@@ -483,7 +544,7 @@ impl<'a> Rotations<'a> {
                 for i in (1..n).rev() {
                     order.swap(i, rng.below(i + 1));
                 }
-                order
+                (0..0).chain(0..0).chain(order)
             }
         }
     }
@@ -576,4 +637,44 @@ pub(super) fn fill_gap(
         pieces.push(piece);
     }
     pieces
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewinding_restores_the_airings_recorded_and_forgotten_since_the_mark() {
+        let clips = ["a", "b"].map(|name| Clip {
+            path: format!("/clips/{name}.mp4").into(),
+            duration: Duration::from_secs(30),
+        });
+        let pool = ClipPool {
+            name: "ads",
+            clips: &clips,
+            rotation: Order::Order,
+            repeat_after_ms: None,
+            kind: EventKind::Break,
+        };
+        let [a, b] = clips.each_ref().map(|clip| clip_media_id(clip).unwrap());
+        let aired = [(20, b.clone()), (10, a.clone())];
+        let mut rotations = Rotations::new(3, [pool], &aired);
+        let airings = |rotations: &Rotations<'_>| rotations.pools[0].aired.clone();
+        let before = airings(&rotations);
+
+        rotations.mark();
+        rotations.record(&a, 40);
+        rotations.record(&a, 30);
+        // Already recorded, so there is nothing to undo.
+        rotations.record(&b, 20);
+        rotations.forget_from(15);
+        rotations.record(&b, 50);
+        rotations.rewind();
+
+        assert_eq!(airings(&rotations), before);
+        // After a rewind nothing is noted until the next mark.
+        rotations.record(&a, 60);
+        rotations.rewind();
+        assert_eq!(airings(&rotations), [vec![10, 60], vec![20]]);
+    }
 }

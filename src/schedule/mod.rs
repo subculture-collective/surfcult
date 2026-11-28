@@ -155,8 +155,8 @@
 //!   same order on every machine.
 //! - **History.** `Resume::recent` holds the earlier programs newest first.
 //!   [`extend`] reads it from the channel's stored program events in pages of
-//!   twice the pool's length, going further back until the rows hold N - k
-//!   distinct pool items or the history ends. A program cut into several
+//!   as many rows as it still lacks (at least 256), going further back until
+//!   the rows hold N - k distinct pool items or the history ends. A program cut into several
 //!   events counts once in the walk.
 //!
 //! # Weighted
@@ -270,8 +270,9 @@
 //! sequential block has found one program from its pool and each shuffle
 //! block, and each source of a weighted block, its N - k items, or the history
 //! ends. A shuffle or weighted channel reads its recent programs back to the
-//! N - k distinct items cooling down in each pool. Usually that is one page of twice the
-//! pool's length; it reads further back when the recent programs are mostly
+//! N - k distinct items cooling down in each pool. It reads in pages of as
+//! many rows as are still lacking (at least 256), so it reads little past
+//! what it needs; it reads further back when the recent programs are mostly
 //! ids no longer in the pool, and reads the whole history when that holds
 //! fewer than N - k distinct pool items. There is no separate cursor to write,
 //! so a crash cannot make the next run repeat items. Because the resume point

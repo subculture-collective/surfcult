@@ -28,11 +28,12 @@ pub struct LibraryChanges {
 }
 
 impl LibraryChanges {
-    /// Whether an event that plays `id` needs a new schedule: the item's
-    /// runtime changed or it is gone. A renamed item does not count; its
-    /// events take the new id.
-    pub fn affects(&self, id: &MediaId) -> bool {
-        self.resized.contains(id) || self.vanished.contains(id)
+    /// The items whose events need a new schedule: their runtime changed or
+    /// they are gone. A renamed item does not count; its events take the new
+    /// id. A set, because a sync can change thousands of items and every
+    /// event of a channel's week is looked up in it.
+    pub fn affected(&self) -> HashSet<&MediaId> {
+        self.resized.iter().chain(&self.vanished).collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -148,9 +149,9 @@ mod tests {
             resized: ids(&["b"]),
             vanished: ids(&["c"]),
         };
-        assert!(!changes.affects(&MediaId::new("a")));
-        assert!(!changes.affects(&MediaId::new("a2")));
-        assert!(changes.affects(&MediaId::new("b")));
-        assert!(changes.affects(&MediaId::new("c")));
+        assert_eq!(
+            changes.affected(),
+            ids(&["b", "c"]).iter().collect::<HashSet<_>>()
+        );
     }
 }

@@ -308,17 +308,22 @@ fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The fewest rows one read of [`recent_history`] asks for.
+const HISTORY_PAGE: usize = 256;
+
 /// Reads `channel`'s programs before `before_ms`, newest first, until every
 /// lane has what it resumes from, or the history ends: a shuffle lane the
 /// N - k distinct pool items it keeps cooling down, a weighted lane the same
 /// for each of its sources' pools, and a sequential lane one program from its
 /// pool. Every run therefore sees what an unbroken run would.
 ///
-/// Pages of twice the pools' total length leave room for programs cut into
-/// several events and ids from other pools or no longer in any, so one page
-/// is usually enough. The read goes further back when the recent rows are
-/// mostly such ids, and reads the whole history when it never satisfies some
-/// pool, for example a block whose pool has not played yet.
+/// A row adds at most one item to a pool, so each page asks for as many rows
+/// as the pool furthest from its target still lacks, and no fewer than
+/// [`HISTORY_PAGE`]: it never reads more than a page past what it needs,
+/// however large the pools are. It reads on past programs cut into several
+/// events and ids from other pools or no longer in any, and reads the whole
+/// history when it never satisfies some pool, for example a block whose pool
+/// has not played yet.
 fn recent_history(
     store: &Store,
     channel: u32,
@@ -347,11 +352,18 @@ fn recent_history(
             }
         }
     }
-    let total: usize = lanes.iter().map(|lane| lane.items().count()).sum();
-    let page = u32::try_from(total.saturating_mul(2).max(1)).unwrap_or(u32::MAX);
     let mut recent = Vec::new();
     let mut bound = before_ms;
-    while needs.iter().any(|(_, target, found)| found.len() < *target) {
+    loop {
+        let lacking = needs
+            .iter()
+            .map(|(_, target, found)| target.saturating_sub(found.len()))
+            .max()
+            .unwrap_or(0);
+        if lacking == 0 {
+            break;
+        }
+        let page = u32::try_from(lacking.max(HISTORY_PAGE)).unwrap_or(u32::MAX);
         let rows = store.recent_programs_before(channel, bound, page)?;
         let full = rows.len() == page as usize;
         for (start_ms, id) in rows {

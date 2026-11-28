@@ -1,12 +1,14 @@
 //! Replaces a channel's future after its config or the items it plays
 //! changed, keeping what is about to air.
 
+use std::collections::HashSet;
+
 use super::extend::{extend, fill};
 use super::sign_off::nights;
 use super::{Extended, HORIZON_MS, ScheduleError};
 use crate::clips::Pool;
 use crate::config::{Channel, Source, Tz};
-use crate::library::{LibraryChanges, MediaItem};
+use crate::library::{LibraryChanges, MediaId, MediaItem};
 use crate::store::{Store, Substitution};
 use crate::timeline::{Event, EventKind};
 
@@ -136,7 +138,7 @@ fn starts_program(event: &Event) -> bool {
 /// that the clock is trusted.
 ///
 /// When an event from `now_ms` on plays an item whose runtime changed or that
-/// left the library ([`LibraryChanges::affects`]), the channel is regenerated
+/// left the library ([`LibraryChanges::affected`]), the channel is regenerated
 /// ([`regenerate`]), so only events after the freeze point change. Each
 /// program of an item that left and that the regeneration replaced is then
 /// recorded as a [`Substitution`], with the media of the event that now
@@ -155,28 +157,36 @@ pub fn reschedule(
 ) -> Result<Extended, ScheduleError> {
     let n = channel.number;
     let before = store.events_between(n, now_ms, i64::MAX)?;
-    if !before.iter().any(|event| changes.affects(&event.media_id)) {
+    let affected = changes.affected();
+    if !before
+        .iter()
+        .any(|event| affected.contains(&event.media_id))
+    {
         return extend(store, channel, pools, clips, timezone, now_ms, true);
     }
     let result = regenerate(store, channel, pools, clips, timezone, now_ms, true)?;
     let after = store.events_between(n, now_ms, i64::MAX)?;
+    let vanished: HashSet<&MediaId> = changes.vanished.iter().collect();
     for event in &before {
-        let replaced = starts_program(event)
-            && changes.vanished.contains(&event.media_id)
-            && !after.contains(event);
-        if replaced {
-            let replacement = after
-                .iter()
-                .find(|e| e.start_ms <= event.start_ms && event.start_ms < e.end_ms)
-                .map(|e| e.media_id.clone());
-            let substitution = Substitution {
-                channel: n,
-                media_id: event.media_id.clone(),
-                scheduled_ms: event.start_ms,
-                replacement,
-            };
-            store.record_substitution(&substitution, now_ms)?;
+        if !starts_program(event) || !vanished.contains(&event.media_id) {
+            continue;
         }
+        // `after` is sorted by start and its events do not overlap, so only
+        // the last one starting by then can be this event or be on then.
+        let started = after.partition_point(|e| e.start_ms <= event.start_ms);
+        let latest = after[..started].last();
+        if latest == Some(event) {
+            continue;
+        }
+        let substitution = Substitution {
+            channel: n,
+            media_id: event.media_id.clone(),
+            scheduled_ms: event.start_ms,
+            replacement: latest
+                .filter(|e| event.start_ms < e.end_ms)
+                .map(|e| e.media_id.clone()),
+        };
+        store.record_substitution(&substitution, now_ms)?;
     }
     Ok(result)
 }
