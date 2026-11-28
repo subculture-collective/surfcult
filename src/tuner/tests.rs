@@ -13,7 +13,7 @@ use super::*;
 use crate::clips::{ClipLibrary, ProbeError, Prober};
 use crate::config::InterstitialPool;
 use crate::library::{AudioStream, FakeMediaSource, MediaItem, MediaKind, VideoStream};
-use crate::player::{Command, FakePlayer, VirtualClock};
+use crate::player::{Command, FakePlayer, FakeStreams, VirtualClock};
 
 /// The moment the key is pressed in most tests.
 const T: i64 = 10_000_000;
@@ -87,6 +87,8 @@ struct Rig {
     tuner: Tuner<FakePlayer>,
     store: Store,
     media: FakeMediaSource,
+    /// Each stream lookup takes 500 ms.
+    streams: FakeStreams,
     clock: VirtualClock,
 }
 
@@ -114,19 +116,22 @@ impl Rig {
             tuner,
             store,
             media,
+            streams: FakeStreams::new(clock.clone()),
             clock,
         }
     }
 
     fn tune(&mut self, channel: u32, now: i64) {
         self.clock.set(now);
-        self.tuner.tune(channel, now);
+        self.tuner.tune(channel);
+        self.at(now);
     }
 
     /// Moves the clock to `now` and lets the tuner handle what is due.
     fn at(&mut self, now: i64) {
         self.clock.set(now);
-        self.tuner.pump(now, &self.store, &self.media);
+        self.tuner
+            .pump(now, &self.store, &self.media, &mut self.streams);
     }
 
     fn issued(&self) -> Vec<(i64, Command)> {
@@ -179,16 +184,9 @@ fn a_tune_shows_static_then_the_clip_then_the_program_at_the_look_ahead_offset()
 
     rig.tune(CHANNEL, T);
     assert_eq!(rig.issued(), [(T, Command::ShowStatic)]);
-    assert_eq!(
-        rig.tuner.state(),
-        &State::Static {
-            channel: CHANNEL,
-            until_ms: T + 500
-        }
-    );
-    assert_eq!(rig.tuner.next_wakeup(), Some(T + 500));
+    assert_eq!(rig.tuner.state(), &State::Static { channel: CHANNEL });
 
-    // Static stays up for 0.5 s.
+    // Static stays up while the stream is looked up, 0.5 s here.
     rig.at(T + 499);
     assert_eq!(rig.issued().len(), 1);
 
@@ -204,7 +202,6 @@ fn a_tune_shows_static_then_the_clip_then_the_program_at_the_look_ahead_offset()
         ]
     );
     assert_eq!(rig.tuner.state(), &State::ClipPlaying { channel: CHANNEL });
-    assert_eq!(rig.tuner.next_wakeup(), None);
 
     // The clip ends and the program starts where it was queued: on time.
     rig.tuner.player_mut().clip_ended();
@@ -445,8 +442,10 @@ fn a_long_filler_stretch_does_not_queue_the_next_program_early() {
 
 #[test]
 fn a_program_up_to_the_limit_after_the_clip_is_still_queued() {
-    // `next` starts exactly `max_early_ms` after the clip ends at T + 1.7 s.
-    let starts = T + 1_700 + 600_000;
+    // `next` starts exactly `max_early_ms` after the clip would end if it
+    // started at the key press, T + 1.2 s. The tuner plans at every tick
+    // while static shows, from the first.
+    let starts = T + 1_200 + 600_000;
     let events = vec![
         event(T - 100_000, T + 1_000, "show", 0, EventKind::Program),
         event(T + 1_000, starts, "fill", 0, EventKind::Filler),
@@ -620,24 +619,21 @@ fn a_second_tune_during_static_cancels_the_first() {
         Timing::default(),
     );
 
-    tuner.tune(5, T);
+    let mut streams = FakeStreams::new(clock.clone());
+    tuner.tune(5);
+    tuner.pump(T, &store, &media, &mut streams);
     clock.set(T + 200);
-    tuner.tune(7, T + 200);
-    assert_eq!(
-        tuner.state(),
-        &State::Static {
-            channel: 7,
-            until_ms: T + 700
-        }
-    );
+    tuner.tune(7);
+    tuner.pump(T + 200, &store, &media, &mut streams);
+    assert_eq!(tuner.state(), &State::Static { channel: 7 });
 
-    // The first sequence's deadline passes and nothing happens.
+    // Channel 5's lookup finishes and nothing happens.
     clock.set(T + 500);
-    tuner.pump(T + 500, &store, &media);
+    tuner.pump(T + 500, &store, &media, &mut streams);
     assert_eq!(tuner.player().commands().len(), 2);
 
     clock.set(T + 700);
-    tuner.pump(T + 700, &store, &media);
+    tuner.pump(T + 700, &store, &media, &mut streams);
     assert_eq!(
         tuner.player().commands(),
         [
@@ -660,13 +656,7 @@ fn a_second_tune_during_the_clip_cancels_it() {
 
     // Static replaces the clip and the queued program in the player.
     rig.tune(CHANNEL, T + 900);
-    assert_eq!(
-        rig.tuner.state(),
-        &State::Static {
-            channel: CHANNEL,
-            until_ms: T + 1_400
-        }
-    );
+    assert_eq!(rig.tuner.state(), &State::Static { channel: CHANNEL });
 
     // A program-started report from the cancelled sequence is ignored: it
     // must not trigger a seek.
@@ -709,13 +699,7 @@ fn a_restarted_player_is_tuned_to_the_same_channel_again() {
     // queues the program where the schedule is then.
     rig.tuner.player_mut().restarted();
     rig.at(T + 60_000);
-    assert_eq!(
-        rig.tuner.state(),
-        &State::Static {
-            channel: CHANNEL,
-            until_ms: T + 60_500
-        }
-    );
+    assert_eq!(rig.tuner.state(), &State::Static { channel: CHANNEL });
     rig.at(T + 60_500);
     assert_eq!(
         rig.commands(),
@@ -738,13 +722,7 @@ fn a_restart_after_a_player_failure_tunes_again() {
     fresh.restarted();
     *rig.tuner.player_mut() = fresh;
     rig.at(T + 1_000);
-    assert_eq!(
-        rig.tuner.state(),
-        &State::Static {
-            channel: CHANNEL,
-            until_ms: T + 1_500
-        }
-    );
+    assert_eq!(rig.tuner.state(), &State::Static { channel: CHANNEL });
 }
 
 #[test]
@@ -765,7 +743,6 @@ fn an_empty_tune_in_pool_leaves_static_up() {
     rig.at(T + 500);
     assert_eq!(rig.failed_with(), Some(&Reason::NoTuneInClip));
     assert_eq!(rig.commands(), [Command::ShowStatic]);
-    assert_eq!(rig.tuner.next_wakeup(), None);
 }
 
 #[test]
@@ -776,7 +753,8 @@ fn a_channel_with_no_schedule_shows_the_standby_card() {
     assert_eq!(rig.failed_with(), Some(&Reason::NoEvents));
     assert_eq!(
         rig.issued(),
-        [(T, Command::ShowStatic), (T + 500, Command::ShowStandby)]
+        // Nothing to look up: the card follows static at once.
+        [(T, Command::ShowStatic), (T, Command::ShowStandby)]
     );
 
     // A channel number nobody scheduled is the same.
@@ -819,9 +797,9 @@ fn a_program_the_media_source_does_not_know_shows_the_standby_card() {
 #[test]
 fn a_rejected_standby_card_is_a_player_failure() {
     let mut rig = Rig::new(Vec::new(), vec![direct("show")], tune_in_clips());
-    rig.tune(CHANNEL, T);
+    rig.tuner.tune(CHANNEL);
     rig.tuner.player_mut().fail_commands("socket closed");
-    rig.at(T + 500);
+    rig.at(T);
     assert_eq!(
         rig.failed_with(),
         Some(&Reason::Player("socket closed".into()))
@@ -918,7 +896,6 @@ fn a_store_that_cannot_be_read_leaves_static_up_with_the_store_error() {
         rig.failed_with()
     );
     assert_eq!(rig.commands(), [Command::ShowStatic]);
-    assert_eq!(rig.tuner.next_wakeup(), None);
 }
 
 #[test]

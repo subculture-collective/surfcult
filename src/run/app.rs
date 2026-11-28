@@ -92,7 +92,8 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot start the schedule upkeep thread: {e}"))?;
     let covers = JellyfinCovers::spawn(JellyfinClient::new(jellyfin.clone()))
         .map_err(|e| format!("cannot start the cover thread: {e}"))?;
-    let (resolver, transcodes) = jellyfin_streams(&jellyfin);
+    let streams = jellyfin_streams(&jellyfin)
+        .map_err(|e| format!("cannot start the stream lookup threads: {e}"))?;
     let mut mpv = MpvConfig::new(runtime_dir()?).with_display(&config.display);
     mpv.crt = settings.crt;
     if let Some(device) = std::env::var(AUDIO_DEVICE_ENV)
@@ -103,7 +104,7 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
         mpv.output_args
             .push(format!("--audio-device={}", device.trim()));
     }
-    let player = MpvPlayer::start(mpv, resolver).map_err(|e| e.to_string())?;
+    let player = MpvPlayer::start(mpv).map_err(|e| e.to_string())?;
 
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [
@@ -136,7 +137,7 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
         player,
         remote,
         clips,
-        Box::new(transcodes),
+        Box::new(streams),
         Box::new(clock_trusted),
         settings,
     );

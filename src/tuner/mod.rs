@@ -7,13 +7,20 @@
 //!
 //! ```text
 //! t=0        tune(channel)        player: show static
-//! t=500      tick                 player: play the clip
-//!                                 player: queue the program for time 500+L
+//!            tick                 ask for the program's stream (Streams::request)
+//! t=s        tick, stream ready   player: play the clip
+//!                                 player: queue the program for time s+L
 //!                                         at its offset, behind the clip
 //!                                 (the player opens it early while the clip plays)
-//! t=500+L    clip ends            the queued program starts
-//! t=500+L+d  program started      if it started late, one seek to the live position
+//! t=s+L      clip ends            the queued program starts
+//! t=s+L+d    program started      if it started late, one seek to the live position
 //! ```
+//!
+//! Static only covers the stream lookup: `s` is however long the lookup
+//! takes, often a single step when the stream was fetched ahead (the
+//! neighbouring channels' programs are). The program is planned again at
+//! each tick while static shows, so its offset is right for the moment the
+//! clip starts.
 //!
 //! The program is queued rather than preloaded paused, because one MPV process
 //! cannot hold a second file paused (ADR 0001, decision 5). The program and
@@ -28,14 +35,14 @@
 //! drives it with four things:
 //!
 //! - [`Tuner::tune`] when the viewer picks a channel;
-//! - [`Tuner::tick`] when the time returned by [`Tuner::next_wakeup`] arrives;
+//! - [`Tuner::tick`] at every step of the loop;
 //! - [`Tuner::clip_ended`] and [`Tuner::program_started`] when the player says
 //!   so. [`Tuner::pump`] reads those from [`Player::poll_event`] and ticks.
 //!
-//! The tuner owns its [`Player`], the screen. It does not own the schedule or
-//! the library: [`Tuner::tick`] and [`Tuner::pump`] take a [`Store`] to read
-//! the channel's events and a [`MediaSource`] to look up each program's
-//! codecs. In production the caller passes the same `&store` for both and
+//! The tuner owns its [`Player`], the screen. It does not own the schedule,
+//! the library or the network: [`Tuner::tick`] and [`Tuner::pump`] take a
+//! [`Store`] to read the channel's events, a [`MediaSource`] to look up each
+//! program's codecs and [`Streams`] to look up its stream without waiting. In production the caller passes the same `&store` for both and
 //! keeps ownership of it, so it can extend schedules and sync the library
 //! between calls. Tests use [`FakePlayer`](crate::player::FakePlayer), an
 //! in-memory store and a
@@ -122,8 +129,8 @@
 //!
 //! - the tune-in pool has no clip ([`Reason::NoTuneInClip`]);
 //! - the schedule cannot be read ([`Reason::Schedule`]);
-//! - the player rejects a command ([`Reason::Player`]), including the
-//!   stand-by card itself. [`crate::player::MpvPlayer`] shows static in
+//! - the program's stream cannot be looked up, or the player rejects a
+//!   command ([`Reason::Player`]), including the stand-by card itself. [`crate::player::MpvPlayer`] shows static in
 //!   place of a card that MPV refused in part.
 //!
 //! The screen stays as it is until the next [`Tuner::tune`]. The tuner does
@@ -147,7 +154,7 @@ use std::fmt;
 use crate::clips::Clip;
 use crate::library::profile::needs_transcode;
 use crate::library::{MediaId, MediaSource};
-use crate::player::{Player, PlayerError, PlayerEvent};
+use crate::player::{Player, PlayerError, PlayerEvent, Streams};
 use crate::store::{Store, StoreError};
 use crate::timeline::{Event, EventKind, Lookup, lookup};
 
@@ -162,8 +169,6 @@ const SCHEDULE_WINDOW_MS: i64 = 60 * 60 * 1000;
 /// and ADR 0001 say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
-    /// How long static shows before the clip starts.
-    pub static_ms: i64,
     /// Expected time from queueing to picture for a program that direct-plays.
     pub direct_start_ms: u64,
     /// The same for a program Jellyfin must transcode.
@@ -178,7 +183,6 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            static_ms: 500,
             direct_start_ms: 1_000,
             transcode_start_ms: 7_000,
             late_tolerance_ms: 500,
@@ -248,8 +252,9 @@ impl fmt::Display for Reason {
 pub enum State {
     /// Nothing has been tuned, or the tuner was stopped.
     Idle,
-    /// Static is on screen. The clip starts at `until_ms`.
-    Static { channel: u32, until_ms: i64 },
+    /// Static is on screen while the program's stream is looked up. The
+    /// clip starts when it is ready.
+    Static { channel: u32 },
     /// The tune-in clip is playing and the program is queued behind it.
     ClipPlaying { channel: u32 },
     /// The clip has ended. The program has not reported that it started.
@@ -317,37 +322,32 @@ impl<P: Player> Tuner<P> {
         &mut self.player
     }
 
-    /// When [`Tuner::tick`] next has something to do, if it does.
-    pub fn next_wakeup(&self) -> Option<i64> {
-        match self.state {
-            State::Static { until_ms, .. } => Some(until_ms),
-            _ => None,
-        }
-    }
-
-    /// The viewer picked `channel` at `now_ms`. Shows static and starts the
-    /// sequence. A sequence already running is cancelled.
-    pub fn tune(&mut self, channel: u32, now_ms: i64) {
+    /// The viewer picked `channel`. Shows static and starts the sequence;
+    /// the next [`Tuner::tick`] asks for the program's stream. A sequence already running is cancelled.
+    pub fn tune(&mut self, channel: u32) {
         self.plan = None;
         self.state = match self.player.show_static() {
-            Ok(()) => State::Static {
-                channel,
-                until_ms: now_ms.saturating_add(self.timing.static_ms),
-            },
+            Ok(()) => State::Static { channel },
             Err(e) => failed(channel, e),
         };
     }
 
-    /// Does what is due at `now_ms`: starts the clip once static has shown for
-    /// long enough, reading the channel's events from `store` and the
-    /// program's codecs from `media`, or shows the stand-by card when there
-    /// is nothing to play. Calling it early or with nothing due does nothing.
-    pub fn tick(&mut self, now_ms: i64, store: &Store, media: &impl MediaSource) {
-        if let State::Static { channel, until_ms } = self.state
-            && now_ms >= until_ms
-        {
-            self.state = match self.start_clip(channel, now_ms, store, media) {
-                Ok(()) => State::ClipPlaying { channel },
+    /// Does what is due at `now_ms`: while static shows, plans the program,
+    /// reading the channel's events from `store` and the program's codecs
+    /// from `media`, asks `streams` for its stream and starts the clip once
+    /// the stream is ready, or shows the stand-by card when there is nothing
+    /// to play. With nothing due it does nothing.
+    pub fn tick(
+        &mut self,
+        now_ms: i64,
+        store: &Store,
+        media: &impl MediaSource,
+        streams: &mut dyn Streams,
+    ) {
+        if let State::Static { channel } = self.state {
+            self.state = match self.start_clip(channel, now_ms, store, media, streams) {
+                Ok(false) => return,
+                Ok(true) => State::ClipPlaying { channel },
                 Err(reason) if reason.shows_standby() => match self.player.show_standby() {
                     Ok(()) => State::Failed { channel, reason },
                     Err(e) => failed(channel, e),
@@ -399,7 +399,7 @@ impl<P: Player> Tuner<P> {
                 self.program_started(now_ms, position_ms)
             }
             PlayerEvent::Failed => self.failed(),
-            PlayerEvent::Restarted => self.restarted(now_ms),
+            PlayerEvent::Restarted => self.restarted(),
         }
     }
 
@@ -419,7 +419,7 @@ impl<P: Player> Tuner<P> {
     /// the start of the sequence, so the program comes back at its live
     /// position; the schedule is in the store and is not touched. Ignored
     /// when nothing is tuned.
-    pub fn restarted(&mut self, now_ms: i64) {
+    pub fn restarted(&mut self) {
         let channel = match &self.state {
             State::Idle => return,
             State::Static { channel, .. }
@@ -428,15 +428,21 @@ impl<P: Player> Tuner<P> {
             | State::Live { channel }
             | State::Failed { channel, .. } => *channel,
         };
-        self.tune(channel, now_ms);
+        self.tune(channel);
     }
 
     /// Hands every pending player event to [`Tuner::handle`], then ticks.
-    pub fn pump(&mut self, now_ms: i64, store: &Store, media: &impl MediaSource) {
+    pub fn pump(
+        &mut self,
+        now_ms: i64,
+        store: &Store,
+        media: &impl MediaSource,
+        streams: &mut dyn Streams,
+    ) {
         while let Some(event) = self.player.poll_event() {
             self.handle(event, now_ms);
         }
-        self.tick(now_ms, store, media);
+        self.tick(now_ms, store, media, streams);
     }
 
     /// Cancels any sequence and stops the player.
@@ -446,13 +452,18 @@ impl<P: Player> Tuner<P> {
         self.player.stop()
     }
 
+    /// Plans the clip and the program at `now_ms` and asks for the
+    /// program's stream. Once the stream is ready, plays the clip and queues
+    /// the program behind it and returns `true`; until then returns `false`
+    /// and static stays up.
     fn start_clip(
         &mut self,
         channel: u32,
         now_ms: i64,
         store: &Store,
         media: &impl MediaSource,
-    ) -> Result<(), Reason> {
+        streams: &mut dyn Streams,
+    ) -> Result<bool, Reason> {
         let mut planned =
             self.plan_clip(channel, now_ms, self.timing.direct_start_ms, store, media)?;
         if planned.needs_transcode {
@@ -470,17 +481,23 @@ impl<P: Player> Tuner<P> {
             target,
             ..
         } = planned;
+        if !streams.request(&target.media_id, target.offset_ms) {
+            return Ok(false);
+        }
+        let stream = streams
+            .take(&target.media_id, target.offset_ms)
+            .map_err(|e| Reason::Player(e.to_string()))?;
         self.player
             .play_clip(&clip.path)
             .map_err(|e| Reason::Player(e.to_string()))?;
         self.player
-            .queue_program(&target.media_id, target.offset_ms)
+            .queue_program(&target.media_id, &stream, target.offset_ms)
             .map_err(|e| Reason::Player(e.to_string()))?;
         self.plan = Some(Plan {
             events,
             media_id: target.media_id,
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Picks the clip for `start_cost_ms` and the program that goes behind it,

@@ -50,6 +50,7 @@
 mod fake;
 mod filter;
 pub mod mpv;
+mod stream;
 
 use std::fmt;
 use std::path::Path;
@@ -62,6 +63,7 @@ use crate::paint::Crt;
 pub use fake::{Command, FakePlayer, Issued, VirtualClock};
 pub use filter::{DEFAULT_GLITCH_EVERY, DEFAULT_STANDBY_FILTERS, Filter, standby_filters};
 pub use mpv::MpvPlayer;
+pub use stream::{FakeStreams, Stream, Streams};
 
 /// Something the player did that the tuner needs to know about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,13 +202,24 @@ pub trait Player {
     /// until something replaces it: for a clip shorter than its event.
     fn loop_clip(&mut self, path: &Path) -> Result<(), PlayerError>;
 
-    /// Queues a program behind the current item. It will play `media`
-    /// starting `start_ms` into it.
-    fn queue_program(&mut self, media: &MediaId, start_ms: u64) -> Result<(), PlayerError>;
+    /// Queues a program behind the current item. It will play `media` from
+    /// `stream`, starting `start_ms` into the media. The stream was looked up
+    /// before ([`Streams`]), so this does not wait on the network.
+    fn queue_program(
+        &mut self,
+        media: &MediaId,
+        stream: &Stream,
+        start_ms: u64,
+    ) -> Result<(), PlayerError>;
 
-    /// Replaces what is on screen with `media` starting `start_ms` into it,
-    /// and drops anything queued.
-    fn play_program(&mut self, media: &MediaId, start_ms: u64) -> Result<(), PlayerError>;
+    /// Replaces what is on screen with `media` from `stream`, starting
+    /// `start_ms` into the media, and drops anything queued.
+    fn play_program(
+        &mut self,
+        media: &MediaId,
+        stream: &Stream,
+        start_ms: u64,
+    ) -> Result<(), PlayerError>;
 
     /// Queues the local clip at `path` behind the current item.
     fn queue_clip(&mut self, path: &Path) -> Result<(), PlayerError>;

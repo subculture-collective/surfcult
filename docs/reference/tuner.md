@@ -4,16 +4,18 @@ The tuner decides what is on screen when the viewer changes channel. The code is
 
 ## The sequence
 
-Times are milliseconds after the key press. `L` is the length of the tune-in clip.
+Times are milliseconds after the key press. `s` is how long the program's stream takes to look up and `L` is the length of the tune-in clip.
 
 ```
-key press (t=0)   show static (about 0.5 s)
-t=500             play a tune-in clip of length L
-                  queue the program for time 500+L behind the clip, at its offset;
+key press (t=0)   show static; ask for the program's stream (Streams::request)
+t=s               the stream is ready: play a tune-in clip of length L
+                  queue the program for time s+L behind the clip, at its offset;
                   the player opens it early while the clip plays
-t=500+L           the clip ends and the queued program starts at the live position
-t=500+L+d         the player reports the start; if it was late, one seek to the live position
+t=s+L             the clip ends and the queued program starts at the live position
+t=s+L+d           the player reports the start; if it was late, one seek to the live position
 ```
+
+Static only covers the lookup; it has no minimum length. The lookup runs in the background ([run.md](run.md#transcodes)), so the loop keeps reading keys meanwhile. When the stream was fetched ahead, as the neighbouring channels' direct-play programs are, the clip follows static in the same step. While static is up the tuner plans again at every tick, so the program's offset is right for the moment the clip starts. A channel with nothing to look up (no events, a gap, a long filler stretch) shows the stand-by card at once.
 
 The program is queued behind the clip, not loaded paused, because one MPV process cannot hold a second file paused ([ADR 0001](../adr/0001-pi-and-library-findings.md), decision 5). The program and its offset come from `timeline::program_from` at the moment the clip ends, so they are right for that moment. If a break is on then, the program after the break is queued at its event's `media_offset_ms`.
 
@@ -23,16 +25,16 @@ The tuner has no clock and never sleeps. Each method takes the time in epoch mil
 
 | Call | When |
 | --- | --- |
-| `tune(channel, now)` | the viewer picks a channel |
-| `tick(now, store, media)` | the time from `next_wakeup()` arrives |
+| `tune(channel)` | the viewer picks a channel |
+| `tick(now, store, media, streams)` | every step of the loop |
 | `clip_ended()` | the player says the clip reached its end |
 | `program_started(now, position_ms)` | the player says the program is on screen |
 
-`restarted(now)` is a fifth call, for when the player says it restarted MPV.
+`restarted()` is a fifth call, for when the player says it restarted MPV.
 
-`pump(now, store, media)` reads the player's pending events with `Player::poll_event`, passes them on, and ticks. `state()` tells where the sequence is: `Static`, `ClipPlaying`, `AwaitingProgram`, `Live`, `Failed` or `Idle`.
+`pump(now, store, media, streams)` reads the player's pending events with `Player::poll_event`, passes them on, and ticks. `state()` tells where the sequence is: `Static`, `ClipPlaying`, `AwaitingProgram`, `Live`, `Failed` or `Idle`.
 
-The tuner owns a `Player` (the screen). `tick` and `pump` also take a `&Store` (the channel's events) and a `&impl MediaSource` (each program's codecs). In production the caller passes the same `&store` for both and keeps ownership of it, so it can extend schedules and sync the library between calls.
+The tuner owns a `Player` (the screen). `tick` and `pump` also take a `&Store` (the channel's events), a `&impl MediaSource` (each program's codecs) and `&mut dyn Streams` (each program's stream, looked up without waiting; `FakeStreams` in tests, where a lookup takes 500 ms of virtual time). In production the caller passes the same `&store` for both and keeps ownership of it, so it can extend schedules and sync the library between calls.
 
 ## Choosing the clip
 
@@ -69,11 +71,11 @@ It leaves static up when:
 
 - the tune-in pool has no clip (`NoTuneInClip`);
 - the schedule cannot be read (`Schedule`);
-- the player rejects a command, or reports that the tune-in clip or the program could not be played (`PlayerEvent::Failed`) before the program started (`Player`). If the player rejects the stand-by card, the reason is `Player`, not the schedule reason, and `MpvPlayer` shows static in place of a card MPV refused in part.
+- the program's stream cannot be looked up, or the player rejects a command, or reports that the tune-in clip or the program could not be played (`PlayerEvent::Failed`) before the program started (`Player`). If the player rejects the stand-by card, the reason is `Player`, not the schedule reason, and `MpvPlayer` shows static in place of a card MPV refused in part.
 
 The card brings its display filters (by default the CRT shader and the glitch; see [player.md](player.md#display-filters)), so they apply in each of the cases above.
 
-The player commands for a channel with no events are `ShowStatic` at the key press and `ShowStandby` 0.5 s later. The tuner does not retry. The screen stays as it is until the next `tune`, or until the player restarts.
+The player commands for a channel with no events are `ShowStatic` and then `ShowStandby`, both at the key press. The tuner does not retry. The screen stays as it is until the next `tune`, or until the player restarts.
 
 ## When the player restarts
 

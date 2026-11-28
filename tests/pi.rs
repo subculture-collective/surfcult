@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use surfcult::jellyfin::{ApiKey, JellyfinClient, JellyfinConfig, Playback, TranscodeSession};
 use surfcult::library::MediaId;
-use surfcult::player::mpv::{MpvConfig, MpvPlayer, Stream};
+use surfcult::player::Stream;
+use surfcult::player::mpv::{MpvConfig, MpvPlayer};
 use surfcult::player::{Filter, Player, PlayerError, PlayerEvent};
 
 const POLL: Duration = Duration::from_millis(20);
@@ -61,10 +62,6 @@ fn config(dir: &Path, filters: Vec<Filter>) -> MpvConfig {
     config.output_args.push("--ao=null".into());
     config.filters = filters;
     config
-}
-
-fn nothing(_: &MediaId, _: u64) -> Result<Stream, PlayerError> {
-    Err(PlayerError::new("no programs in this test"))
 }
 
 /// A second connection to the player's MPV, to read properties.
@@ -149,11 +146,7 @@ struct Sample {
 
 /// Polls `player` every 20 ms for `seconds`, as the caller's loop must for the
 /// glitch, and measures MPV and this process.
-fn measure<R: surfcult::player::mpv::StreamResolver>(
-    player: &mut MpvPlayer<R>,
-    probe: &mut Probe,
-    seconds: u64,
-) -> Sample {
+fn measure(player: &mut MpvPlayer, probe: &mut Probe, seconds: u64) -> Sample {
     let pid = player.pid().expect("MPV is running");
     let (d0, v0, dd0) = (
         probe.count("frame-drop-count"),
@@ -241,7 +234,7 @@ fn tune_in_clip(dir: &Path) -> PathBuf {
 fn mpv_is_restarted_when_it_dies_or_hangs() {
     let dir = run_dir("watchdog");
     let clip = sample("Test_Jellyfin_1080p_HEVC_8bit_5M.mp4");
-    let mut player = MpvPlayer::start(config(&dir, vec![]), nothing).unwrap();
+    let mut player = MpvPlayer::start(config(&dir, vec![])).unwrap();
     let mut probe = Probe::open(&dir);
 
     player.play_clip(&clip).unwrap();
@@ -364,12 +357,14 @@ fn jellyfin_urls_play_in_mpv() {
                 }
             };
 
-            let mut player = MpvPlayer::start(config(&dir, vec![]), resolver).unwrap();
+            let mut player = MpvPlayer::start(config(&dir, vec![])).unwrap();
             let mut probe = Probe::open(&dir);
             player.play_clip(&clip).unwrap();
             let queued = Instant::now();
+            let media = MediaId::new(id);
+            let stream = resolver(&media, START_MS).expect("Jellyfin can play the program");
             player
-                .queue_program(&MediaId::new(id), START_MS)
+                .queue_program(&media, &stream, START_MS)
                 .expect("the program could be queued");
             let kind = *kind.lock().unwrap();
 
@@ -481,7 +476,7 @@ fn standby_card_and_crt_cost_on_the_pi() {
         let mut cfg = config(&dir, filters);
         cfg.standby_filters = standby;
         cfg.glitch_every = Duration::from_secs(3);
-        let mut player = MpvPlayer::start(cfg, nothing).unwrap();
+        let mut player = MpvPlayer::start(cfg).unwrap();
         let mut probe = Probe::open(&dir);
         player.show_standby().unwrap();
         sleep(Duration::from_secs(4));
@@ -518,7 +513,7 @@ fn standby_card_and_crt_cost_on_the_pi() {
         let mut rows = Vec::new();
         for (label, filters) in [("without crt", vec![]), ("global crt", vec![Filter::Crt])] {
             let dir = run_dir("video");
-            let mut player = MpvPlayer::start(config(&dir, filters), nothing).unwrap();
+            let mut player = MpvPlayer::start(config(&dir, filters)).unwrap();
             let mut probe = Probe::open(&dir);
             player.play_clip(&sample(file)).unwrap();
             sleep(Duration::from_secs(4));
