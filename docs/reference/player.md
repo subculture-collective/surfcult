@@ -130,7 +130,7 @@ The shader compiles and runs under OpenGL ES 3.1 (Mesa with `MESA_GLES_VERSION_O
 
 ## Programs and the Jellyfin key
 
-The player does not know Jellyfin. It asks a `StreamResolver` for a `Stream`: a URL, the HTTP headers it needs, and `stream_offset_ms`, the media position where the stream begins. That offset is 0 for a file or a direct-play stream, and the start position for a transcode that Jellyfin starts there. The player subtracts it from start and seek positions and adds it to the position it reports. A closure `Fn(&MediaId, u64) -> Result<Stream, PlayerError>` is a resolver; the Jellyfin one is issue #21.
+The player does not know Jellyfin, and never waits on the network. The caller looks each program up first (`player::Streams`, `run::JellyfinStreams` in production) and passes the `Stream` to `queue_program` or `play_program`: a URL, the HTTP headers it needs, and `stream_offset_ms`, the media position where the stream begins. That offset is 0 for a file or a direct-play stream, and the start position for a transcode that Jellyfin starts there. The player subtracts it from start and seek positions and adds it to the position it reports.
 
 The headers, such as `Authorization: MediaBrowser Token="KEY"`, are sent through the socket as MPV's `http-header-fields` property just before the program is appended. They are never in MPV's arguments, the URL or a file. A stream without headers clears the property, so the key is not sent to another server.
 
@@ -160,7 +160,7 @@ The visualizer was chosen for its cost. On Kvant (Ryzen 9 9900X, FFmpeg 7.1, one
 
 `end-file` for static or the stand-by card, with any other reason (`stop`, `redirect`), for an entry that never started, or for an entry a later command replaced, reports nothing. Later `playback-restart` events of a program come from seeks and are dropped.
 
-A `PlayerError` says whether the program source did not answer (`PlayerError::unreachable`, `is_unreachable`): every program would fail the same way until it does. `run::JellyfinResolver` returns one when Jellyfin's `PlaybackInfo` request fails to connect or times out, or answers 502, 503 or 504; any other refusal is about the one item.
+A `PlayerError` says whether the program source did not answer (`PlayerError::unreachable`, `is_unreachable`): every program would fail the same way until it does. `run::JellyfinStreams` returns one when Jellyfin's `PlaybackInfo` request fails to connect or times out, or answers 502, 503 or 504; any other refusal is about the one item.
 
 ## The watchdog
 

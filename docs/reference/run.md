@@ -154,7 +154,7 @@ SIGINT, SIGTERM and SIGHUP quit too. Quitting stops the transcodes and MPV, then
 
 ## Changing channel
 
-A channel change stops the transcodes of the program on screen and runs the tuner's sequence: static for 0.5 s, a clip from the tune-in pool, then the program at its live position ([tuner](tuner.md)). The tune-in pool is the top-level `tune_in_pool` key of `channels.toml`, `tune-in` when the key is not set. A pool the key names must exist. When the pool has no clips, a change shows static and then the program, without a clip.
+A channel change stops the transcodes of the program on screen and runs the tuner's sequence: static while the program's stream is looked up, a clip from the tune-in pool, then the program at its live position ([tuner](tuner.md)). Static has no minimum length: with the stream fetched ahead it shows for one step. The tune-in pool is the top-level `tune_in_pool` key of `channels.toml`, `tune-in` when the key is not set. A pool the key names must exist. When the pool has no clips, a change shows static and then the program, without a clip.
 
 ## The playback driver
 
@@ -180,7 +180,17 @@ After a tune that ended without a program, on the stand-by card, the driver take
 
 ## Transcodes
 
-The stream resolver asks Jellyfin how to play each program (`JellyfinClient::playback`). A direct-play URL begins at the start of the media and MPV seeks to the position; a transcode begins at the position. Each transcode session is remembered and stopped (`JellyfinClient::stop_transcode`) when the program leaves the screen: a channel change, a boundary that replaces it, a player restart, and quitting. Stopping is best effort; an error is logged.
+`run::JellyfinStreams` asks Jellyfin how to play each program (`JellyfinClient::playback`) on two background threads, so the loop never waits on the network. A direct-play URL begins at the start of the media and MPV seeks to the position; a transcode begins at the position.
+
+Streams are asked for ahead of when they play:
+
+- the tuner asks for the program as soon as a key is pressed, ahead of every prefetch, and keeps static up until it is ready;
+- once a tune settles, and every 5 minutes after, the programs on now on the channels above and below are asked for, if they direct-play;
+- the playback driver asks for each program event that starts within the next minute, so a boundary or a program queued behind a break's last clip finds it ready.
+
+What comes back is kept: a direct-play stream serves any start position for 30 minutes; a transcode serves its start and up to 10 s after it, once, for 2 minutes; a failure is kept for 10 s. A program that was not asked for ahead is looked up when it is needed, and only then does the loop wait. While the technical-difficulties slate is up the retry also runs in the background.
+
+Each transcode session handed to the player is stopped (`JellyfinClient::stop_transcode`) when the program leaves the screen: a channel change, a boundary that replaces it, a player restart, and quitting. The stop runs on its own thread, so it never delays the next program; quitting waits for the stops already asked for. Stopping is best effort; an error is logged.
 
 ## The banner
 

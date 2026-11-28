@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use super::{Overlay, Picture, Player, PlayerError, PlayerEvent, Slate, VideoArea};
+use super::{Overlay, Picture, Player, PlayerError, PlayerEvent, Slate, Stream, VideoArea};
 use crate::library::MediaId;
 use crate::overlay::Banner;
 use crate::paint::Crt;
@@ -189,14 +189,24 @@ impl Player for FakePlayer {
         self.record(Command::PlayClip(path.to_path_buf()))
     }
 
-    fn queue_program(&mut self, media: &MediaId, start_ms: u64) -> Result<(), PlayerError> {
+    fn queue_program(
+        &mut self,
+        media: &MediaId,
+        _stream: &Stream,
+        start_ms: u64,
+    ) -> Result<(), PlayerError> {
         self.record(Command::QueueProgram {
             media_id: media.clone(),
             start_ms,
         })
     }
 
-    fn play_program(&mut self, media: &MediaId, start_ms: u64) -> Result<(), PlayerError> {
+    fn play_program(
+        &mut self,
+        media: &MediaId,
+        _stream: &Stream,
+        start_ms: u64,
+    ) -> Result<(), PlayerError> {
         self.record(Command::PlayProgram {
             media_id: media.clone(),
             start_ms,
@@ -300,8 +310,12 @@ mod tests {
         player.show_standby().unwrap();
         clock.set(1_500);
         player.play_clip(Path::new("/clips/a.mp4")).unwrap();
-        player.queue_program(&MediaId::new("m"), 4_000).unwrap();
-        player.play_program(&MediaId::new("n"), 5_000).unwrap();
+        player
+            .queue_program(&MediaId::new("m"), &Stream::new("m"), 4_000)
+            .unwrap();
+        player
+            .play_program(&MediaId::new("n"), &Stream::new("n"), 5_000)
+            .unwrap();
         player.queue_clip(Path::new("/clips/b.mp4")).unwrap();
         player.seek(9_000).unwrap();
         player.stop().unwrap();

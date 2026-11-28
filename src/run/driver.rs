@@ -31,6 +31,14 @@
 //! ident, loops until the next item replaces it at the boundary, so the
 //! screen never runs out of video. Nothing is queued behind it.
 //!
+//! # Streams
+//!
+//! A program's stream is looked up in the background ([`Streams`]). At each
+//! step the driver asks ahead for the program events that start within
+//! [`PREFETCH_MS`], so the stream is ready when a boundary plays it or a
+//! clip before it queues it. Only a program nobody asked for ahead makes the
+//! step wait for its lookup.
+//!
 //! # Position
 //!
 //! The position always comes from the schedule at the current time, never
@@ -74,13 +82,11 @@ use std::time::Duration;
 use crate::clips::{Clip, ClipLibrary};
 use crate::library::profile::needs_transcode;
 use crate::library::{MediaId, MediaSource};
-use crate::player::{Player, PlayerError, Slate};
+use crate::player::{Player, PlayerError, Slate, Streams};
 use crate::schedule::{clip_media_id, fit, record_fit};
 use crate::store::{Store, Substitution};
 use crate::timeline::{Event, EventKind, Lookup, lookup, program_from};
 use crate::tuner::Timing;
-
-use super::Streams;
 
 /// How far ahead the driver reads the channel's events.
 const READ_SPAN_MS: i64 = 3 * 60 * 60 * 1000;
@@ -96,6 +102,11 @@ const RECHECK_MS: i64 = 60 * 1000;
 /// While the technical-difficulties slate stands in for a program, the
 /// program is tried again this often.
 const RETRY_MS: i64 = 60 * 1000;
+
+/// The streams of program events that start within this much of now are
+/// looked up ahead. It covers the last clip of a break, whose successor is
+/// queued when the clip starts.
+const PREFETCH_MS: i64 = 60 * 1000;
 
 /// A clip that ends within this much of its event's end gets the next item
 /// queued behind it.
@@ -345,9 +356,17 @@ impl Driver {
                 event, offset_ms, ..
             } = lookup(&f.events, now_ms)
         {
-            let event = event.clone();
-            f.show(event, offset_ms, now_ms, cx);
-            self.set_fire(&*cx.store);
+            // The retry waits in the background for Jellyfin, checking at
+            // each step, so a Jellyfin that does not answer never holds up
+            // the loop.
+            if cx.streams.request(&event.media_id, offset_ms) {
+                let event = event.clone();
+                f.show(event, offset_ms, now_ms, cx);
+                self.set_fire(&*cx.store);
+            }
+        }
+        if let Some(f) = self.following.as_ref() {
+            f.prefetch(now_ms, cx.streams);
         }
         let due = self
             .following
@@ -485,6 +504,33 @@ impl Following {
         }
     }
 
+    /// Asks in the background for the streams of the program events that
+    /// start within [`PREFETCH_MS`], so they are ready at their boundary or
+    /// when a clip before them is queued. The program on screen is not asked
+    /// for again.
+    fn prefetch(&self, now_ms: i64, streams: &mut dyn Streams) {
+        let until = now_ms.saturating_add(PREFETCH_MS);
+        let first = self
+            .events
+            .partition_point(|event| event.start_ms <= now_ms);
+        let mut previous = match &self.on {
+            On::Event(event) => Some(event),
+            _ => None,
+        };
+        for event in self.events[first..]
+            .iter()
+            .take_while(|event| event.start_ms <= until)
+        {
+            if event.kind == EventKind::Program
+                && !previous.is_some_and(|before| continues(before, event))
+                && !self.unplayable.contains(event)
+            {
+                streams.prefetch(&event.media_id, event.media_offset_ms);
+            }
+            previous = Some(event);
+        }
+    }
+
     /// Reads the channel's events from `now_ms` on. A read that fails keeps
     /// the events read before and is tried again a minute later.
     fn refresh(&mut self, now_ms: i64, store: &Store) {
@@ -531,7 +577,11 @@ impl Following {
                 return;
             }
             cx.streams.stop_all();
-            match cx.player.play_program(&event.media_id, offset_ms) {
+            let played = cx
+                .streams
+                .take(&event.media_id, offset_ms)
+                .and_then(|stream| cx.player.play_program(&event.media_id, &stream, offset_ms));
+            match played {
                 Ok(()) => {
                     self.awaiting = Some(event.media_id.clone());
                     record(cx.store, channel, &event.media_id, now_ms, "played");
@@ -675,8 +725,12 @@ impl Following {
         }
         let next = next.clone();
         let queued = if next.kind == EventKind::Program {
-            cx.player
-                .queue_program(&next.media_id, next.media_offset_ms)
+            cx.streams
+                .take(&next.media_id, next.media_offset_ms)
+                .and_then(|stream| {
+                    cx.player
+                        .queue_program(&next.media_id, &stream, next.media_offset_ms)
+                })
                 .map(|()| self.awaiting = Some(next.media_id.clone()))
         } else {
             match clip_for(cx.clips, &next.media_id) {

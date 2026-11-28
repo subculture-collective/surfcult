@@ -79,21 +79,23 @@ use crate::clips::{Clip, ClipLibrary};
 use crate::config::{Channel, Config, Picture};
 use crate::input::{Input, Key};
 use crate::jellyfin::{JellyfinError, SyncReport};
+use crate::library::profile::needs_transcode;
 use crate::library::{MediaId, MediaSource};
 use crate::overlay::{self, DEFAULT_BANNER_MS};
 use crate::paint::now_playing::NowPlaying;
 use crate::paint::watermark::Form;
 use crate::paint::{self, Crt, Image};
-use crate::player::{Overlay, Player, PlayerEvent, Slate, VideoArea};
+use crate::player::{Overlay, Player, PlayerEvent, Slate, Streams, VideoArea};
 use crate::server::AdminCommand;
 use crate::store::Store;
+use crate::timeline::{Lookup, program_from};
 use crate::tuner::{State, Timing, Tuner};
 
 pub use clock::{CLOCK_ENV, trusted as clock_trusted};
 pub use covers::{COVER_SIDE, Covers, JellyfinCovers};
 use driver::{Context, Driver, ProgramStartContext};
 pub use now::{day_lines, now_lines};
-pub use streams::{JellyfinResolver, Streams, Transcodes, jellyfin as jellyfin_streams};
+pub use streams::{JellyfinStreams, jellyfin as jellyfin_streams};
 use upkeep::{Here, Inline, Job, Reply, Upkeep};
 
 /// The loop's durations.
@@ -163,6 +165,12 @@ struct PictureShown {
 /// How often the loop takes finished background clip probes.
 const CLIPS_EVERY_MS: i64 = 5_000;
 
+/// How often the neighbouring channels' streams are asked for again while a
+/// channel is on, as their programs change.
+const NEIGHBOURS_EVERY_MS: i64 = 5 * 60 * 1000;
+
+const HOUR_MS: i64 = 60 * 60 * 1000;
+
 /// The TV. See the module documentation.
 pub struct Tv<P, I> {
     config: Config,
@@ -214,6 +222,9 @@ pub struct Tv<P, I> {
     covers_wanted: Vec<MediaId>,
     /// When finished clip probes are next taken from the library.
     clips_due_ms: i64,
+    /// When the streams of the neighbouring channels' programs are next
+    /// asked for; `None` until a tune lands.
+    neighbours_due_ms: Option<i64>,
     /// The clip issues already logged, so each is logged once.
     clip_issues: HashSet<String>,
     /// The clock slate is up until the clock is trusted.
@@ -281,6 +292,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             covers_asked: HashSet::new(),
             covers_wanted: Vec::new(),
             clips_due_ms: 0,
+            neighbours_due_ms: None,
             clip_issues: HashSet::new(),
             waiting_for_clock: false,
             quit: false,
@@ -329,7 +341,9 @@ impl<P: Player, I: Input> Tv<P, I> {
         self.request_upkeep(now_ms, store);
         self.upkeep_replies(now_ms, store);
         if let Some(&first) = self.numbers.first() {
-            self.tune(first, now_ms);
+            self.tune(first);
+            // Asks for the program's stream now rather than at the first step.
+            self.tuner.tick(now_ms, store, store, self.streams.as_mut());
         } else {
             eprintln!("surfcult: the config has no channels");
         }
@@ -350,7 +364,7 @@ impl<P: Player, I: Input> Tv<P, I> {
         if let Some((number, _, due_ms)) = self.entry
             && now_ms >= due_ms
         {
-            self.finish_entry(number, now_ms);
+            self.finish_entry(number);
         }
         self.pump(now_ms, store);
         self.settle(now_ms, store);
@@ -367,6 +381,10 @@ impl<P: Player, I: Input> Tv<P, I> {
         self.draw_menu();
         self.show_picture(store);
         self.show_watermark(now_ms);
+        if self.neighbours_due_ms.is_some_and(|due| now_ms >= due) {
+            self.neighbours_due_ms = Some(now_ms.saturating_add(NEIGHBOURS_EVERY_MS));
+            self.prefetch_neighbours(now_ms, store);
+        }
         if now_ms >= self.clips_due_ms {
             self.clips_due_ms = now_ms.saturating_add(CLIPS_EVERY_MS);
             if self.clips.collect() {
@@ -501,7 +519,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             AdminCommand::Tune(channel) => {
                 if self.numbers.contains(&channel) {
                     self.entry = None;
-                    self.tune(channel, now_ms);
+                    self.tune(channel);
                 }
             }
             AdminCommand::SetCrt(crt) => self.choose_crt(crt, store),
@@ -563,7 +581,7 @@ impl<P: Player, I: Input> Tv<P, I> {
                 // the entry without waiting.
                 let width = self.numbers.last().map_or(0, |n| n.to_string().len());
                 if digits >= width.max(2) {
-                    self.finish_entry(number, now_ms);
+                    self.finish_entry(number);
                 } else {
                     self.entry = Some((number, digits, now_ms + self.settings.entry_ms));
                 }
@@ -571,7 +589,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             Key::Next | Key::Previous => {
                 self.entry = None;
                 if let Some(target) = self.neighbour(key == Key::Next) {
-                    self.tune(target, now_ms);
+                    self.tune(target);
                 }
             }
             Key::Banner => self.banner_pending = self.driver.following(),
@@ -586,10 +604,10 @@ impl<P: Player, I: Input> Tv<P, I> {
 
     /// Ends number entry: tunes `number` when there is such a channel and
     /// ignores it otherwise.
-    fn finish_entry(&mut self, number: u32, now_ms: i64) {
+    fn finish_entry(&mut self, number: u32) {
         self.entry = None;
         if self.numbers.contains(&number) {
-            self.tune(number, now_ms);
+            self.tune(number);
         }
     }
 
@@ -608,7 +626,8 @@ impl<P: Player, I: Input> Tv<P, I> {
         Some(self.numbers[index])
     }
 
-    fn tune(&mut self, channel: u32, now_ms: i64) {
+    fn tune(&mut self, channel: u32) {
+        self.neighbours_due_ms = None;
         self.streams.stop_all();
         self.driver.leave();
         self.banner_pending = false;
@@ -625,7 +644,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             }
             self.picture = picture;
         }
-        self.tuner.tune(channel, now_ms);
+        self.tuner.tune(channel);
     }
 
     /// Hands the player's events to the tuner and the driver, then ticks the
@@ -679,7 +698,7 @@ impl<P: Player, I: Input> Tv<P, I> {
                 eprintln!("surfcult: cannot show the stand-by card: {e}");
             }
         }
-        self.tuner.tick(now_ms, store, store);
+        self.tuner.tick(now_ms, store, store, self.streams.as_mut());
     }
 
     /// When the tuner's sequence has settled, gives the screen to the driver
@@ -693,6 +712,7 @@ impl<P: Player, I: Input> Tv<P, I> {
                 self.driver.join_live(channel, now_ms, store);
                 self.banner_pending = true;
                 self.watermark.landed(now_ms);
+                self.neighbours_due_ms = Some(now_ms);
             }
             State::Failed { channel, reason } => {
                 eprintln!("surfcult: channel {channel}: {reason}");
@@ -704,6 +724,7 @@ impl<P: Player, I: Input> Tv<P, I> {
                 self.driver.join_standby(channel, now_ms, store);
                 self.banner_pending = true;
                 self.watermark.landed(now_ms);
+                self.neighbours_due_ms = Some(now_ms);
             }
             State::Idle
             | State::Static { .. }
@@ -867,7 +888,7 @@ impl<P: Player, I: Input> Tv<P, I> {
                 if let Some(target) = target
                     && Some(target) != self.channel
                 {
-                    self.tune(target, now_ms);
+                    self.tune(target);
                 }
                 true
             }
@@ -1141,6 +1162,35 @@ impl<P: Player, I: Input> Tv<P, I> {
             }
         }
         self.covers_wanted = wanted;
+    }
+
+    /// Asks in the background for the streams of the programs on now on the
+    /// channels above and below, so Up or Down finds them ready and static
+    /// shows for a step at most. Only direct-play items: a transcode starts
+    /// where it was asked for, and the viewer would get there later.
+    fn prefetch_neighbours(&mut self, now_ms: i64, store: &Store) {
+        let Some(channel) = self.channel else {
+            return;
+        };
+        let at = now_ms.saturating_add_unsigned(self.settings.timing.direct_start_ms);
+        for up in [true, false] {
+            let Some(number) = self.neighbour(up).filter(|&n| n != channel) else {
+                continue;
+            };
+            let Ok(events) = store.events_between(number, now_ms, at.saturating_add(HOUR_MS))
+            else {
+                continue;
+            };
+            if let Lookup::On {
+                event, offset_ms, ..
+            } = program_from(&events, at)
+                && store
+                    .resolve(&event.media_id)
+                    .is_ok_and(|item| !needs_transcode(&item))
+            {
+                self.streams.prefetch(&event.media_id, offset_ms);
+            }
+        }
     }
 
     fn channel_config(&self, number: u32) -> Option<&Channel> {

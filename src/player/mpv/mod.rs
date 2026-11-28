@@ -14,9 +14,10 @@
 //!
 //! # Programs and the Jellyfin key
 //!
-//! The player does not know Jellyfin. A [`StreamResolver`] turns a media id
-//! and start position into a [`Stream`]: a URL, the HTTP headers it needs and
-//! where in the media the stream begins. The headers are set as MPV's
+//! The player does not know Jellyfin. The caller looks each program up
+//! first ([`Streams`](crate::player::Streams)) and hands the player a
+//! [`Stream`]: a URL, the HTTP headers it needs and where in the media the
+//! stream begins. The headers are set as MPV's
 //! `http-header-fields` property just before the program is appended, so the
 //! key travels only through the socket: never in MPV's arguments, never in
 //! the URL and never in a file. (ADR 0001 suggested a config file passed with
@@ -102,7 +103,6 @@ mod tests;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -112,7 +112,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     DEFAULT_GLITCH_EVERY, DEFAULT_STANDBY_FILTERS, Filter, Overlay, Picture, Player, PlayerError,
-    PlayerEvent, Slate, VideoArea, standby_filters,
+    PlayerEvent, Slate, Stream, VideoArea, standby_filters,
 };
 use crate::config::Display;
 use crate::library::MediaId;
@@ -326,63 +326,9 @@ impl MpvConfig {
     }
 }
 
-/// Where MPV reads a program from.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Stream {
-    /// A URL or local path. It must not hold a key.
-    pub url: String,
-    /// HTTP headers to send with every request for `url`, such as
-    /// `Authorization: MediaBrowser Token="KEY"`.
-    pub headers: Vec<(String, String)>,
-    /// The media position, in milliseconds, at which the stream begins: 0 for
-    /// a file or a direct-play stream, the start position for a transcode
-    /// that Jellyfin starts there.
-    pub stream_offset_ms: u64,
-}
-
-impl Stream {
-    /// A stream that begins at the start of the media.
-    pub fn new(url: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
-            headers: Vec::new(),
-            stream_offset_ms: 0,
-        }
-    }
-}
-
-/// Prints header names only, so a key never lands in a log.
-impl fmt::Debug for Stream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();
-        f.debug_struct("Stream")
-            .field("url", &self.url)
-            .field("headers", &names)
-            .field("stream_offset_ms", &self.stream_offset_ms)
-            .finish()
-    }
-}
-
-/// Turns a program into a [`Stream`]. A closure
-/// `Fn(&MediaId, u64) -> Result<Stream, PlayerError>` is one.
-pub trait StreamResolver {
-    /// The stream that plays `media` from `start_ms` into it.
-    fn stream(&self, media: &MediaId, start_ms: u64) -> Result<Stream, PlayerError>;
-}
-
-impl<F> StreamResolver for F
-where
-    F: Fn(&MediaId, u64) -> Result<Stream, PlayerError>,
-{
-    fn stream(&self, media: &MediaId, start_ms: u64) -> Result<Stream, PlayerError> {
-        self(media, start_ms)
-    }
-}
-
 /// A [`Player`] backed by one MPV process. See the module documentation.
-pub struct MpvPlayer<R> {
+pub struct MpvPlayer {
     config: MpvConfig,
-    resolver: R,
     child: Option<Child>,
     session: Option<Session>,
     last_start: Instant,
@@ -402,7 +348,7 @@ pub struct MpvPlayer<R> {
     picture: Option<Picture>,
 }
 
-impl<R> MpvPlayer<R> {
+impl MpvPlayer {
     /// The process id of the running MPV, if one is running.
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(Child::id)
@@ -452,9 +398,9 @@ impl<R> MpvPlayer<R> {
     }
 }
 
-impl<R: StreamResolver> MpvPlayer<R> {
+impl MpvPlayer {
     /// Starts MPV and connects to it.
-    pub fn start(config: MpvConfig, resolver: R) -> Result<Self, PlayerError> {
+    pub fn start(config: MpvConfig) -> Result<Self, PlayerError> {
         prepare_runtime_dir(&config.runtime_dir)?;
         let socket = config.socket();
         if socket.as_os_str().len() > MAX_SOCKET_PATH {
@@ -472,7 +418,6 @@ impl<R: StreamResolver> MpvPlayer<R> {
             card_text: config.standby_text.clone(),
             overlays: HashMap::new(),
             config,
-            resolver,
             child: None,
             session: None,
             last_start: Instant::now(),
@@ -655,7 +600,7 @@ impl<R: StreamResolver> MpvPlayer<R> {
     }
 }
 
-impl<R> Drop for MpvPlayer<R> {
+impl Drop for MpvPlayer {
     fn drop(&mut self) {
         self.shut_down();
         let _ = fs::remove_file(self.config.socket());
@@ -673,7 +618,7 @@ impl<R> Drop for MpvPlayer<R> {
     }
 }
 
-impl<R: StreamResolver> Player for MpvPlayer<R> {
+impl Player for MpvPlayer {
     fn show_static(&mut self) -> Result<(), PlayerError> {
         let source = self.config.static_source.clone();
         self.with_session(|s| s.show_static(&source))
@@ -693,14 +638,22 @@ impl<R: StreamResolver> Player for MpvPlayer<R> {
         self.with_session(|s| s.play_clip(path))
     }
 
-    fn queue_program(&mut self, media: &MediaId, start_ms: u64) -> Result<(), PlayerError> {
-        let stream = self.resolver.stream(media, start_ms)?;
-        self.with_session(|s| s.queue_program(&stream, start_ms))
+    fn queue_program(
+        &mut self,
+        _media: &MediaId,
+        stream: &Stream,
+        start_ms: u64,
+    ) -> Result<(), PlayerError> {
+        self.with_session(|s| s.queue_program(stream, start_ms))
     }
 
-    fn play_program(&mut self, media: &MediaId, start_ms: u64) -> Result<(), PlayerError> {
-        let stream = self.resolver.stream(media, start_ms)?;
-        self.with_session(|s| s.play_program(&stream, start_ms))
+    fn play_program(
+        &mut self,
+        _media: &MediaId,
+        stream: &Stream,
+        start_ms: u64,
+    ) -> Result<(), PlayerError> {
+        self.with_session(|s| s.play_program(stream, start_ms))
     }
 
     fn queue_clip(&mut self, path: &Path) -> Result<(), PlayerError> {

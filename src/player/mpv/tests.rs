@@ -641,18 +641,13 @@ fn a_closed_socket_loses_the_connection() {
 
 /// An [`MpvPlayer`] connected to `fake`, with a `sleep` process standing in
 /// for MPV. A restart would run a binary that does not exist, so it fails.
-fn player_on(fake: &FakeMpv, dir: &Path) -> MpvPlayer<impl StreamResolver> {
+fn player_on(fake: &FakeMpv, dir: &Path) -> MpvPlayer {
     player_with(fake, dir, &[], &DEFAULT_STANDBY_FILTERS)
 }
 
 /// [`player_on`] with these global and stand-by filters, set up as
 /// [`MpvPlayer::start`] sets them up.
-fn player_with(
-    fake: &FakeMpv,
-    dir: &Path,
-    filters: &[Filter],
-    standby: &[Filter],
-) -> MpvPlayer<impl StreamResolver> {
+fn player_with(fake: &FakeMpv, dir: &Path, filters: &[Filter], standby: &[Filter]) -> MpvPlayer {
     let child = std::process::Command::new("sleep")
         .arg("60")
         .spawn()
@@ -671,7 +666,6 @@ fn player_with(
     MpvPlayer {
         card_text: config.standby_text.clone(),
         config,
-        resolver: |_: &MediaId, _: u64| Err(PlayerError::new("no programs here")),
         child: Some(child),
         session: Some(session),
         last_start: Instant::now(),
@@ -1057,8 +1051,7 @@ fn a_restart_gives_the_new_mpv_the_global_shaders() {
         ..MpvConfig::new(&run)
     };
     let crt = run.join("crt.glsl");
-    let resolver = |_: &MediaId, _: u64| Err(PlayerError::new("no programs here"));
-    let mut player = MpvPlayer::start(config, resolver).unwrap();
+    let mut player = MpvPlayer::start(config).unwrap();
     let list = [crt.to_str().unwrap()];
     assert_eq!(fake.commands(), [shaders(&list)]);
     assert_eq!(fs::read_to_string(&crt).unwrap(), CRT_SHADER);
@@ -1267,11 +1260,17 @@ mod real {
         let dir = tempfile::tempdir().unwrap();
         let song = make_song(dir.path(), 4);
         let url = song.to_str().unwrap().to_owned();
-        let resolver = move |_: &MediaId, _: u64| Ok(Stream::new(url.clone()));
-        let mut player = MpvPlayer::start(headless(&dir.path().join("run")), resolver).unwrap();
+        let resolver = move |_: &MediaId, _: u64| Ok::<_, PlayerError>(Stream::new(url.clone()));
+        let mut player = MpvPlayer::start(headless(&dir.path().join("run"))).unwrap();
 
         player.set_picture(Some(Picture::Visualizer)).unwrap();
-        player.play_program(&MediaId::new("s"), 1_000).unwrap();
+        player
+            .play_program(
+                &MediaId::new("s"),
+                &resolver(&MediaId::new("s"), 1_000).unwrap(),
+                1_000,
+            )
+            .unwrap();
         let events = wait_for(&mut player, 15, |e| {
             matches!(e, PlayerEvent::ProgramStarted { .. } | PlayerEvent::Failed)
         });
@@ -1293,7 +1292,13 @@ mod real {
 
         // A cover channel's song has no video track at all.
         player.set_picture(Some(Picture::Cover)).unwrap();
-        player.play_program(&MediaId::new("s"), 1_000).unwrap();
+        player
+            .play_program(
+                &MediaId::new("s"),
+                &resolver(&MediaId::new("s"), 1_000).unwrap(),
+                1_000,
+            )
+            .unwrap();
         let events = wait_for(&mut player, 15, |e| {
             matches!(e, PlayerEvent::ProgramStarted { .. } | PlayerEvent::Failed)
         });
@@ -1315,16 +1320,22 @@ mod real {
         let program = make_clip(dir.path(), "program.mp4", 6);
         let url = program.to_str().unwrap().to_owned();
         let resolver = move |_: &MediaId, _: u64| {
-            Ok(Stream {
+            Ok::<_, PlayerError>(Stream {
                 headers: auth(),
                 ..Stream::new(url.clone())
             })
         };
-        let mut player = MpvPlayer::start(headless(&dir.path().join("run")), resolver).unwrap();
+        let mut player = MpvPlayer::start(headless(&dir.path().join("run"))).unwrap();
 
         player.show_static().unwrap();
         player.play_clip(&clip).unwrap();
-        player.queue_program(&MediaId::new("p"), 2_000).unwrap();
+        player
+            .queue_program(
+                &MediaId::new("p"),
+                &resolver(&MediaId::new("p"), 2_000).unwrap(),
+                2_000,
+            )
+            .unwrap();
         let events = wait_for(&mut player, 15, |e| {
             matches!(e, PlayerEvent::ProgramStarted { .. })
         });
@@ -1370,11 +1381,17 @@ mod real {
         let clip = make_clip(dir.path(), "clip.mp4", 1);
         let program = make_clip(dir.path(), "program.mp4", 3);
         let url = program.to_str().unwrap().to_owned();
-        let resolver = move |_: &MediaId, _: u64| Ok(Stream::new(url.clone()));
-        let mut player = MpvPlayer::start(headless(&dir.path().join("run")), resolver).unwrap();
+        let resolver = move |_: &MediaId, _: u64| Ok::<_, PlayerError>(Stream::new(url.clone()));
+        let mut player = MpvPlayer::start(headless(&dir.path().join("run"))).unwrap();
 
         player.show_standby().unwrap();
-        player.play_program(&MediaId::new("p"), 1_000).unwrap();
+        player
+            .play_program(
+                &MediaId::new("p"),
+                &resolver(&MediaId::new("p"), 1_000).unwrap(),
+                1_000,
+            )
+            .unwrap();
         player.queue_clip(&clip).unwrap();
         let banner = Banner {
             number: 3,
@@ -1412,8 +1429,7 @@ mod real {
         }
         let dir = tempfile::tempdir().unwrap();
         let clip = make_clip(dir.path(), "clip.mp4", 1);
-        let resolver = |_: &MediaId, _: u64| Err(PlayerError::new("no programs here"));
-        let mut player = MpvPlayer::start(headless(&dir.path().join("run")), resolver).unwrap();
+        let mut player = MpvPlayer::start(headless(&dir.path().join("run"))).unwrap();
         player.show_standby().unwrap();
 
         // The generator never ends: after a few seconds the bars still play
@@ -1458,7 +1474,7 @@ mod real {
         let dir = tempfile::tempdir().unwrap();
         let clip = make_clip(dir.path(), "clip.mp4", 1);
         let resolver = move |media: &MediaId, _: u64| {
-            Ok(Stream {
+            Ok::<_, PlayerError>(Stream {
                 headers: auth(),
                 ..Stream::new(format!(
                     "http://127.0.0.1:{port}/Videos/{}/stream?static=true",
@@ -1466,9 +1482,15 @@ mod real {
                 ))
             })
         };
-        let mut player = MpvPlayer::start(headless(&dir.path().join("run")), resolver).unwrap();
+        let mut player = MpvPlayer::start(headless(&dir.path().join("run"))).unwrap();
         player.play_clip(&clip).unwrap();
-        player.queue_program(&MediaId::new("abc"), 0).unwrap();
+        player
+            .queue_program(
+                &MediaId::new("abc"),
+                &resolver(&MediaId::new("abc"), 0).unwrap(),
+                0,
+            )
+            .unwrap();
 
         let request = requests.recv_timeout(Duration::from_secs(15)).unwrap();
         let first_line = request.lines().next().unwrap();
@@ -1489,8 +1511,7 @@ mod real {
         let dir = tempfile::tempdir().unwrap();
         let clip = make_clip(dir.path(), "clip.mp4", 1);
         let long = make_clip(dir.path(), "long.mp4", 30);
-        let resolver = |_: &MediaId, _: u64| Err(PlayerError::new("no programs here"));
-        let mut player = MpvPlayer::start(headless(&dir.path().join("run")), resolver).unwrap();
+        let mut player = MpvPlayer::start(headless(&dir.path().join("run"))).unwrap();
         player.play_clip(&long).unwrap();
         let first = player.pid().unwrap();
 
@@ -1516,12 +1537,11 @@ mod real {
         }
         let dir = tempfile::tempdir().unwrap();
         let long = make_clip(dir.path(), "long.mp4", 30);
-        let resolver = |_: &MediaId, _: u64| Err(PlayerError::new("no programs here"));
         let config = MpvConfig {
             command_timeout: Duration::from_millis(500),
             ..headless(&dir.path().join("run"))
         };
-        let mut player = MpvPlayer::start(config, resolver).unwrap();
+        let mut player = MpvPlayer::start(config).unwrap();
         player.play_clip(&long).unwrap();
         let first = player.pid().unwrap();
 
@@ -1543,14 +1563,13 @@ mod real {
         }
         let dir = tempfile::tempdir().unwrap();
         let run = dir.path().join("run");
-        let resolver = |_: &MediaId, _: u64| Err(PlayerError::new("no programs here"));
-        let mut player = MpvPlayer::start(headless(&run), resolver).unwrap();
+        let mut player = MpvPlayer::start(headless(&run)).unwrap();
         let crt = run.join("crt.glsl").to_str().unwrap().to_owned();
-        let property = |player: &mut MpvPlayer<_>, name: &str| -> Value {
+        let property = |player: &mut MpvPlayer, name: &str| -> Value {
             player.session.as_mut().unwrap().get_property(name).unwrap()
         };
         // The selected subtitle track, if any, and whether it is the card's.
-        let subtitles = |player: &mut MpvPlayer<_>| -> Vec<(bool, Value)> {
+        let subtitles = |player: &mut MpvPlayer| -> Vec<(bool, Value)> {
             let tracks = property(player, "track-list");
             tracks
                 .as_array()

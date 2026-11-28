@@ -22,7 +22,8 @@ use crate::library::{
 };
 use crate::overlay::{Banner, clock};
 use crate::player::{
-    Command, FakePlayer, Overlay, Picture, PlayerError, Slate, VideoArea, VirtualClock,
+    Command, FakePlayer, FakeStreams, Overlay, Picture, PlayerError, Slate, Stream, VideoArea,
+    VirtualClock,
 };
 use crate::store::{LibraryEntry, Substitution};
 use crate::timeline::{Event, EventKind};
@@ -65,13 +66,23 @@ impl Player for TestPlayer {
     fn play_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
         self.fake.play_clip(path)
     }
-    fn queue_program(&mut self, media: &MediaId, start_ms: u64) -> Result<(), PlayerError> {
+    fn queue_program(
+        &mut self,
+        media: &MediaId,
+        stream: &Stream,
+        start_ms: u64,
+    ) -> Result<(), PlayerError> {
         self.check(media)?;
-        self.fake.queue_program(media, start_ms)
+        self.fake.queue_program(media, stream, start_ms)
     }
-    fn play_program(&mut self, media: &MediaId, start_ms: u64) -> Result<(), PlayerError> {
+    fn play_program(
+        &mut self,
+        media: &MediaId,
+        stream: &Stream,
+        start_ms: u64,
+    ) -> Result<(), PlayerError> {
         self.check(media)?;
-        self.fake.play_program(media, start_ms)
+        self.fake.play_program(media, stream, start_ms)
     }
     fn queue_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
         self.fake.queue_clip(path)
@@ -123,15 +134,6 @@ impl Player for TestPlayer {
     }
     fn poll_event(&mut self) -> Option<PlayerEvent> {
         self.fake.poll_event()
-    }
-}
-
-/// Counts `stop_all` calls.
-struct CountedStreams(Rc<Cell<usize>>);
-
-impl Streams for CountedStreams {
-    fn stop_all(&mut self) {
-        self.0.set(self.0.get() + 1);
     }
 }
 
@@ -299,7 +301,9 @@ impl Rig {
             broken: HashSet::new(),
             down: false,
         };
-        let stops = Rc::new(Cell::new(0));
+        // Each stream lookup takes 500 ms.
+        let streams = FakeStreams::new(clock.clone());
+        let stops = streams.stops();
         let trusted = Rc::new(Cell::new(true));
         let trust = trusted.clone();
         let tv = Tv::new(
@@ -307,7 +311,7 @@ impl Rig {
             player,
             FakeInput::new(),
             clips,
-            Box::new(CountedStreams(stops.clone())),
+            Box::new(streams),
             Box::new(move || trust.get()),
             Settings {
                 watermark,
@@ -492,6 +496,33 @@ fn up_and_down_wrap_around_the_channel_numbers_in_order() {
 }
 
 #[test]
+fn the_neighbouring_channels_direct_play_streams_are_fetched_ahead_so_up_and_down_skip_the_wait() {
+    let mut rig = Rig::new();
+    rig.write(3, &[program(T - 10 * MIN, T + 50 * MIN, "show", 0)]);
+    rig.write(5, &[program(T - 10 * MIN, T + 50 * MIN, "movie", 0)]);
+    rig.write(7, &[program(T - 10 * MIN, T + 50 * MIN, "tc", 0)]);
+    rig.start();
+    rig.go_live(T);
+    rig.step(T + 5_000);
+    rig.take();
+    // Channel 5's movie direct-plays and was asked for on landing: the clip
+    // follows static in the same step.
+    rig.press(Key::Next, T + 10_000);
+    let commands = rig.take();
+    assert_eq!(commands[0], Command::ShowStatic);
+    assert!(matches!(commands[1], Command::PlayClip(_)), "{commands:?}");
+    rig.go_live(T + 9_500);
+    rig.step(T + 15_000);
+    rig.take();
+    // Channel 7's transcode was not asked for ahead: static stays up while
+    // it is looked up.
+    rig.press(Key::Next, T + 20_000);
+    assert_eq!(rig.take(), [Command::ShowStatic]);
+    rig.step(T + 20_500);
+    assert!(matches!(rig.take()[0], Command::PlayClip(_)));
+}
+
+#[test]
 fn a_tune_shows_static_a_tune_in_clip_the_program_at_its_live_position_and_the_banner() {
     let mut rig = Rig::new();
     hour_everywhere(&mut rig);
@@ -555,10 +586,11 @@ fn switching_away_and_back_resumes_at_the_live_position() {
     rig.go_live(T + MIN);
     rig.press(Key::Previous, T + 5 * MIN);
     let back = rig.go_live(T + 5 * MIN);
-    // Fifteen minutes in (plus the sequence), not where the viewer left
-    // and not from the start.
+    // Fifteen minutes in (plus the clip), not where the viewer left and not
+    // from the start. Channel 3 is next to channel 5 and its stream was
+    // fetched ahead, so the clip followed static at once.
     assert!(
-        back.contains(&queue("show", 15 * MIN + 500 + TUNE_IN_MS)),
+        back.contains(&queue("show", 15 * MIN + TUNE_IN_MS)),
         "{back:?}"
     );
     // Each channel change stopped the streams of the program before it.
@@ -721,10 +753,10 @@ fn a_tune_into_a_gap_shows_the_card_with_off_the_air_and_follows_on() {
     let mut rig = Rig::new();
     rig.write(3, &[program(T + 5 * MIN, T + 50 * MIN, "movie", 0)]);
     rig.start();
-    rig.take();
+    // There is nothing to look up, so the card follows static at once.
+    assert_eq!(rig.take().last(), Some(&Command::ShowStandby));
     rig.step(T + 500);
     let commands = rig.take();
-    assert_eq!(commands[0], Command::ShowStandby);
     assert_eq!(
         banners(&commands),
         [Banner {
@@ -773,7 +805,7 @@ fn an_unplayable_program_without_filler_shows_the_card_and_the_loop_goes_on() {
     rig.step(T + 2 * MIN);
     assert_eq!(rig.take(), [play("movie", 0)]);
     rig.press(Key::Next, T + 2 * MIN + 10_000);
-    assert_eq!(rig.take(), [Command::ShowStatic]);
+    assert_eq!(rig.take()[0], Command::ShowStatic);
 }
 
 fn hour_on(rig: &mut Rig, channel: u32) {
@@ -813,7 +845,7 @@ fn a_restarted_player_tunes_again_and_shows_the_banner_again() {
     rig.go_live(T);
     rig.fake().restarted();
     rig.step(T + MIN);
-    assert_eq!(rig.take(), [Command::ShowStatic]);
+    assert_eq!(rig.commands()[0], Command::ShowStatic);
     let live = rig.go_live(T + MIN);
     assert_eq!(banners(&live).len(), 1);
 }
@@ -1001,10 +1033,14 @@ fn with_jellyfin_unreachable_the_slate_shows_clips_play_and_programs_come_back()
         rig.take(),
         [Command::ShowSlate(Slate::TechnicalDifficulties)]
     );
-    // Jellyfin is back: the next retry plays the program at its live position.
+    // Jellyfin is back: the next retry looks the program up in the
+    // background, the slate staying up meanwhile, and plays it at its live
+    // position.
     rig.tv.player_mut().down = false;
     rig.step(T + 5 * MIN + 30_000);
-    assert_eq!(rig.take(), [play("movie", 4 * MIN)]);
+    assert_eq!(rig.take(), []);
+    rig.step(T + 5 * MIN + 30_500);
+    assert_eq!(rig.take(), [play("movie", 4 * MIN + 500)]);
     let outcomes: Vec<_> = rig.history(7).into_iter().skip(1).collect();
     assert_eq!(
         outcomes,
@@ -1012,7 +1048,7 @@ fn with_jellyfin_unreachable_the_slate_shows_clips_play_and_programs_come_back()
             ("movie".into(), T + MIN, "failed".into()),
             (ad1, T + 4 * MIN, "played".into()),
             ("movie".into(), T + 4 * MIN + 30_000, "failed".into()),
-            ("movie".into(), T + 5 * MIN + 30_000, "played".into()),
+            ("movie".into(), T + 5 * MIN + 30_500, "played".into()),
         ]
     );
     assert_eq!(rig.store.substitutions(7).unwrap(), []);
