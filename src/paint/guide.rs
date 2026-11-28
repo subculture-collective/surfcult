@@ -6,15 +6,31 @@
 //! top-right quarter is left clear, where the player draws the video
 //! ([`VideoArea::TopRight`](crate::player::VideoArea::TopRight)). The bottom
 //! half is the grid: a header of three half-hour slots, a date row, and
-//! [`ROWS`] channel rows, drawn as their own overlay ([`draw_rows`]) so they
-//! can scroll. The clock cell at the head of the grid is a
-//! separate overlay ([`draw_clock`]), so the clock can tick without
-//! redrawing the whole guide.
+//! [`ROWS`] channel rows.
+//!
+//! The screen is drawn in parts, each its own overlay, so a change redraws
+//! only what it changes:
+//!
+//! - the body ([`draw_body`]), which is the same every time;
+//! - the slot times and the date ([`draw_header`]);
+//! - the clock cell ([`draw_clock`]), which ticks;
+//! - every channel row, none of them in focus ([`draw_rows`]), which can
+//!   scroll;
+//! - the focused cell ([`draw_focus`]), put over the rows where they are
+//!   scrolled to ([`place_focus`]);
+//! - the info panel ([`draw_info`]).
+//!
+//! The header, the focused cell and the info panel are patches
+//! ([`patch`](super::patch)): they have the pixels a CRT pass over the whole
+//! would give them. The body and the rows come before the pass, which the
+//! caller runs; the patches have had it.
 
 use tiny_skia::PathBuilder;
 
 use super::palette::*;
-use super::{Canvas, Font, Rgba, Shadow};
+use super::patch::{self, Area, REACH};
+use super::{Canvas, Crt, Font, Rgba, Shadow};
+use crate::player::Overlay;
 
 /// The number of channel rows on screen.
 pub const ROWS: usize = 4;
@@ -37,6 +53,22 @@ pub const PITCH: u32 = 92;
 pub const VISIBLE: u32 = ROWS as u32 * PITCH;
 const EDGE: f32 = 3.0;
 const MARGIN: u32 = 16;
+/// The slots' left edge and width, from the grid's left edge.
+const SLOTS_X: f32 = CHANNEL_W + GAP;
+const SLOTS_W: f32 = GRID_W - CHANNEL_W - GAP;
+
+const SCREEN_AREA: Area = Area::new(0, 0, SCREEN.0 as i32, SCREEN.1 as i32);
+/// The info panel's lines and their glow, inside its quarter.
+const INFO_AREA: Area = Area::new(72, 100, 960, 452);
+/// The slot times, the date and their glow, right of the clock's cell.
+const HEADER_AREA: Area = Area::new(356, 544, 1848, 684);
+/// The part of the screen the rows show in.
+const ROWS_AREA: Area = Area::new(
+    GRID_X as i32,
+    ROWS_Y as i32,
+    (GRID_X + GRID_W) as i32,
+    ROWS_Y as i32 + VISIBLE as i32,
+);
 
 /// What one program cell shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +82,6 @@ pub struct GuideCell {
     /// The program ends after the grid's last slot.
     pub continues_after: bool,
     pub movie: bool,
-    pub focused: bool,
 }
 
 /// One channel row.
@@ -73,6 +104,8 @@ pub struct GuideView {
     pub date: String,
     /// Every channel's row, in order; [`draw_rows`] draws them.
     pub rows: Vec<GuideRow>,
+    /// The focused cell: its row in `rows` and its place in that row.
+    pub focus: Option<(usize, usize)>,
 }
 
 fn shadow() -> Option<Shadow> {
@@ -112,124 +145,191 @@ fn centred(
     );
 }
 
-/// The guide as a full-screen canvas for [`finish`](super::finish), with the
-/// top-right quarter clear for the video and the clock cell left to
-/// [`draw_clock`].
-pub fn draw(view: &GuideView) -> Canvas {
-    let font = Font::archivo();
+/// What of the guide never changes: the fields behind the info panel and the
+/// grid, and the header's and the date row's empty cells.
+fn paint_background(c: &mut Canvas) {
     let (sw, sh) = SCREEN;
-    let mut c = Canvas::new(sw as u32, sh as u32);
 
-    // The info panel in the top-left quarter.
+    // Behind the info panel in the top-left quarter.
     c.fill_gradient(0.0, 0.0, sw / 2.0, sh / 2.0, FIELD_TOP, FIELD_BOTTOM);
-    for (i, line) in view.info.iter().enumerate() {
-        let color = if i == 1 { YELLOW } else { WHITE };
-        centred(
-            &mut c,
-            &font,
-            line,
-            52.0,
-            GRID_X,
-            sw / 2.0 - GRID_X,
-            170.0 + 80.0 * i as f32,
-            color,
-        );
-    }
-
     // The bottom half behind the grid.
     c.fill_gradient(0.0, sh / 2.0, sw, sh / 2.0, FIELD_BOTTOM, BEVEL_DARK);
 
     // The header: the clock's place, then the three slots.
-    let slots_x = GRID_X + CHANNEL_W + GAP;
-    let slots_w = GRID_W - CHANNEL_W - GAP;
-    let slot_w = (slots_w - 2.0 * GAP) / 3.0;
-    for (i, slot) in view.slots.iter().enumerate() {
-        let x = slots_x + i as f32 * (slot_w + GAP);
-        bevel(&mut c, x, HEADER_Y, slot_w, HEADER_H, CELL);
-        centred(
-            &mut c,
-            &font,
-            slot,
-            34.0,
-            x,
-            slot_w,
-            HEADER_Y + 39.0,
-            YELLOW,
-        );
+    for i in 0..3 {
+        let (x, w) = slot(i);
+        bevel(c, x, HEADER_Y, w, HEADER_H, CELL);
     }
-    bevel(&mut c, GRID_X, DATE_Y, CHANNEL_W, DATE_H, CELL);
-    bevel(&mut c, slots_x, DATE_Y, slots_w, DATE_H, CELL);
+    let slots_x = GRID_X + SLOTS_X;
+    bevel(c, GRID_X, DATE_Y, CHANNEL_W, DATE_H, CELL);
+    bevel(c, slots_x, DATE_Y, SLOTS_W, DATE_H, CELL);
+}
+
+/// The left edge and width of the header's slot `i`.
+fn slot(i: usize) -> (f32, f32) {
+    let width = (SLOTS_W - 2.0 * GAP) / 3.0;
+    (GRID_X + SLOTS_X + i as f32 * (width + GAP), width)
+}
+
+/// The slot times and the date, in their cells.
+fn paint_header(c: &mut Canvas, view: &GuideView) {
+    let font = Font::archivo();
+    for (i, time) in view.slots.iter().enumerate() {
+        let (x, w) = slot(i);
+        centred(c, &font, time, 34.0, x, w, HEADER_Y + 39.0, YELLOW);
+    }
     centred(
-        &mut c,
+        c,
         &font,
         &view.date,
         28.0,
-        slots_x,
-        slots_w,
+        GRID_X + SLOTS_X,
+        SLOTS_W,
         DATE_Y + 31.0,
         YELLOW,
     );
+}
 
-    // The video's quarter is cleared last, so nothing drawn above spills
-    // into it.
-    let (qw, qh) = ((sw / 2.0) as u32, (sh / 2.0) as u32);
+/// The info panel's lines.
+fn paint_info(c: &mut Canvas, info: &[String; 4]) {
+    let font = Font::archivo();
+    for (i, line) in info.iter().enumerate() {
+        let color = if i == 1 { YELLOW } else { WHITE };
+        centred(
+            c,
+            &font,
+            line,
+            52.0,
+            GRID_X,
+            SCREEN.0 / 2.0 - GRID_X,
+            170.0 + 80.0 * i as f32,
+            color,
+        );
+    }
+}
+
+/// The video's quarter is cleared last, so nothing drawn spills into it.
+fn clear_video(c: &mut Canvas) {
+    let (qw, qh) = ((SCREEN.0 / 2.0) as u32, (SCREEN.1 / 2.0) as u32);
     c.clear_rect(qw, 0, qw, qh);
+}
+
+/// The part of the guide that is the same every time, as a full-screen
+/// canvas for [`finish`](super::finish), with the top-right quarter clear for
+/// the video.
+pub fn draw_body() -> Canvas {
+    let mut c = Canvas::new(SCREEN.0 as u32, SCREEN.1 as u32);
+    paint_background(&mut c);
+    clear_video(&mut c);
     c
 }
 
-/// The channel rows, one under another, as one canvas with its top left
-/// at the first row's place on the screen. The guide shows [`VISIBLE`] rows
-/// of it at a time with `Player::show_overlay_rows` and scrolls through the
-/// rest with `Player::scroll_overlay`. Rows are [`PITCH`] pixels apart, a
-/// multiple of 4, so scrolling by whole rows keeps the CRT pass's scanlines
-/// on the screen's rows.
-pub fn draw_rows(rows: &[GuideRow]) -> Canvas {
+/// The body with the header and the info panel drawn into it, before the CRT
+/// pass: what the layers must look like together.
+#[cfg(test)]
+pub(super) fn draw_whole(view: &GuideView) -> Canvas {
+    let mut c = Canvas::new(SCREEN.0 as u32, SCREEN.1 as u32);
+    paint_background(&mut c);
+    paint_header(&mut c, view);
+    paint_info(&mut c, &view.info);
+    clear_video(&mut c);
+    c
+}
+
+/// The slot times and the date as a patch with the CRT pass at `crt`, to go
+/// over the body and under the clock and the rows.
+pub fn draw_header(view: &GuideView, crt: Crt) -> Overlay {
+    patch::render(HEADER_AREA, SCREEN_AREA, (0, 0), crt, |c| {
+        paint_background(c);
+        paint_header(c, view);
+    })
+}
+
+/// The info panel's lines as an opaque patch with the CRT pass at `crt`, to
+/// go over the body.
+pub fn draw_info(info: &[String; 4], crt: Crt) -> Overlay {
+    patch::render(INFO_AREA, SCREEN_AREA, (0, 0), crt, |c| {
+        paint_background(c);
+        paint_info(c, info);
+    })
+}
+
+/// The part of `body`, after the CRT pass, that the rows show over.
+/// [`under_rows`] adds the header to it.
+pub fn backdrop(body: &Overlay) -> Overlay {
+    patch::crop(body, ROWS_AREA)
+}
+
+/// Puts the part of `header` that the rows show over into `backdrop`, which
+/// is then what is on screen under them.
+pub fn under_rows(backdrop: &mut Overlay, header: &Overlay) {
+    let shared = patch::crop(header, ROWS_AREA);
+    let stride = backdrop.width as usize * 4;
+    let (dx, dy) = (shared.x - backdrop.x, shared.y - backdrop.y);
+    for (y, line) in shared
+        .bgra
+        .chunks_exact((shared.width as usize * 4).max(4))
+        .enumerate()
+    {
+        let start = (dy as usize + y) * stride + dx as usize * 4;
+        backdrop.bgra[start..start + line.len()].copy_from_slice(line);
+    }
+}
+
+/// Where a cell is across the rows' bitmap: its left edge and width, or
+/// `None` when it is too narrow to draw.
+fn cell_span(cell: &GuideCell) -> Option<(f32, f32)> {
+    let x = SLOTS_X + cell.left.clamp(0.0, 1.0) * SLOTS_W;
+    let w = (cell.right.clamp(0.0, 1.0) - cell.left.clamp(0.0, 1.0)) * SLOTS_W - GAP;
+    (w >= 4.0).then_some((x, w))
+}
+
+/// The rows, from the top left of their bitmap. `focus` names a channel's
+/// number and one of its cells, which is drawn in the focus colour and
+/// outlined, in each copy of the channel's row. What the canvas does not show
+/// is skipped.
+fn paint_rows(c: &mut Canvas, rows: &[GuideRow], focus: Option<(u32, usize)>) {
     let font = Font::archivo();
-    let slots_x = CHANNEL_W + GAP;
-    let slots_w = GRID_W - CHANNEL_W - GAP;
-    let mut c = Canvas::new(GRID_W as u32, (rows.len() as u32).max(1) * PITCH);
     for (r, row) in rows.iter().enumerate() {
         let y = r as f32 * PITCH as f32;
-        bevel(&mut c, 0.0, y, CHANNEL_W, ROW_H, CELL);
-        centred(
-            &mut c,
-            &font,
-            &format!("{:02}", row.number),
-            32.0,
-            0.0,
-            CHANNEL_W,
-            y + 38.0,
-            YELLOW,
-        );
-        centred(
-            &mut c,
-            &font,
-            &row.name,
-            26.0,
-            0.0,
-            CHANNEL_W,
-            y + 72.0,
-            YELLOW,
-        );
-        for cell in &row.cells {
-            let x = slots_x + cell.left.clamp(0.0, 1.0) * slots_w;
-            let w = (cell.right.clamp(0.0, 1.0) - cell.left.clamp(0.0, 1.0)) * slots_w - GAP;
-            if w < 4.0 {
+        if !c.shows(0.0, y, GRID_W, y + PITCH as f32) {
+            continue;
+        }
+        if c.shows(0.0, y, CHANNEL_W, y + ROW_H) {
+            bevel(c, 0.0, y, CHANNEL_W, ROW_H, CELL);
+            centred(
+                c,
+                &font,
+                &format!("{:02}", row.number),
+                32.0,
+                0.0,
+                CHANNEL_W,
+                y + 38.0,
+                YELLOW,
+            );
+            centred(c, &font, &row.name, 26.0, 0.0, CHANNEL_W, y + 72.0, YELLOW);
+        }
+        for (i, cell) in row.cells.iter().enumerate() {
+            let Some((x, w)) = cell_span(cell) else {
+                continue;
+            };
+            if !c.shows(x, y, x + w, y + ROW_H) {
                 continue;
             }
-            let fill = match (cell.focused, cell.movie) {
+            let focused = focus == Some((row.number, i));
+            let fill = match (focused, cell.movie) {
                 (true, _) => FOCUS,
                 (false, true) => MOVIE,
                 (false, false) => SERIES,
             };
-            bevel(&mut c, x, y, w, ROW_H, fill);
+            bevel(c, x, y, w, ROW_H, fill);
             let left = if cell.continues_before { 30.0 } else { 14.0 };
             let right = if cell.continues_after { 34.0 } else { 14.0 };
             if cell.continues_before {
-                arrow(&mut c, x + 8.0, y + ROW_H / 2.0, -1.0);
+                arrow(c, x + 8.0, y + ROW_H / 2.0, -1.0);
             }
             if cell.continues_after {
-                arrow(&mut c, x + w - 8.0, y + ROW_H / 2.0, 1.0);
+                arrow(c, x + w - 8.0, y + ROW_H / 2.0, 1.0);
             }
             let room = w - left - right;
             let title = font.fit(&cell.title, 34.0, 0.0, room.max(0.0));
@@ -246,13 +346,119 @@ pub fn draw_rows(rows: &[GuideRow]) -> Canvas {
                     shadow(),
                 );
             }
-            if cell.focused {
+            if focused {
                 c.outline(x, y, w, ROW_H, YELLOW, 6.0);
             }
         }
     }
+}
 
+/// The height of the bitmap [`draw_rows`] gives for `rows`.
+fn rows_height(rows: &[GuideRow]) -> u32 {
+    (rows.len() as u32).max(1) * PITCH
+}
+
+/// The channel rows, one under another, none of them in focus, as one canvas
+/// with its top left at the first row's place on the screen. The guide shows
+/// [`VISIBLE`] rows of it at a time with `Player::show_overlay_rows` and
+/// scrolls through the rest with `Player::scroll_overlay`. Rows are
+/// [`PITCH`] pixels apart, a multiple of 4, so scrolling by whole rows keeps
+/// the CRT pass's scanlines on the screen's rows.
+pub fn draw_rows(rows: &[GuideRow]) -> Canvas {
+    let mut c = Canvas::new(GRID_W as u32, rows_height(rows));
+    paint_rows(&mut c, rows, None);
     c.at(GRID_X as i32, ROWS_Y as i32)
+}
+
+/// The row of `view` that shows the focus while the rows show from
+/// `first_row` of their bitmap: the focused row or, with fewer than
+/// [`ROWS`] channels before it, its copy in the bitmap's repeat of the first
+/// rows. `None` when neither the cell nor its glow is on screen.
+pub fn focus_row(view: &GuideView, first_row: u32) -> Option<usize> {
+    let (focused, _) = view.focus?;
+    let number = view.rows.get(focused)?.number;
+    let shown = i64::from(first_row)..i64::from(first_row) + i64::from(VISIBLE);
+    let overlap = |top: i64, bottom: i64| (bottom.min(shown.end) - top.max(shown.start)).max(0);
+    view.rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.number == number)
+        .map(|(at, _)| {
+            let top = at as i64 * i64::from(PITCH);
+            let bottom = top + ROW_H as i64;
+            let reach = i64::from(REACH);
+            (
+                overlap(top, bottom),
+                overlap(top - reach, bottom + reach),
+                at,
+            )
+        })
+        .filter(|&(_, glow, _)| glow > 0)
+        .max()
+        .map(|(_, _, at)| at)
+}
+
+/// The focused cell of `view` in the focus colour, with what is around it as
+/// far as it glows: a patch of the rows' bitmap at `row`, the focused row or
+/// its copy ([`focus_row`]), with the CRT pass at `crt`, placed as when the
+/// bitmap shows from its top. [`place_focus`] puts it on screen. `None` when
+/// no cell has the focus or it is too narrow to draw.
+pub fn draw_focus(view: &GuideView, row: usize, crt: Crt) -> Option<Overlay> {
+    let (_, i) = view.focus?;
+    let focused = view.rows.get(row)?;
+    let (x, w) = cell_span(focused.cells.get(i)?)?;
+    let top = row as i32 * PITCH as i32;
+    let cell = Area::new(
+        x.floor() as i32,
+        top,
+        (x + w).ceil() as i32,
+        top + ROW_H as i32,
+    );
+    let bounds = Area::new(0, 0, GRID_W as i32, rows_height(&view.rows) as i32);
+    Some(patch::render(
+        cell.grown(REACH),
+        bounds,
+        (GRID_X as i32, ROWS_Y as i32),
+        crt,
+        |c| paint_rows(c, &view.rows, Some((focused.number, i))),
+    ))
+}
+
+/// The rows with the focused cell drawn into them, before the CRT pass: what
+/// the rows and the focus layer must look like together.
+#[cfg(test)]
+pub(super) fn draw_whole_rows(view: &GuideView) -> Canvas {
+    let focus = view.focus.map(|(r, i)| (view.rows[r].number, i));
+    let mut c = Canvas::new(GRID_W as u32, rows_height(&view.rows));
+    paint_rows(&mut c, &view.rows, focus);
+    c.at(GRID_X as i32, ROWS_Y as i32)
+}
+
+/// What the focus layer shows while the rows show from `first_row` of their
+/// bitmap: the part of `focus` ([`draw_focus`]) that is among the rows on
+/// screen, flattened onto `backdrop` so that it is opaque and covers the
+/// same cell without focus. `None` when none of it is on screen.
+pub fn place_focus(focus: &Overlay, backdrop: &Overlay, first_row: u32) -> Option<Overlay> {
+    // Where the patch and the screen are, in the rows' bitmap.
+    let top = i64::from(focus.y) - ROWS_Y as i64;
+    let first_row = i64::from(first_row);
+    let from = top.max(first_row);
+    let to = (top + i64::from(focus.height)).min(first_row + i64::from(VISIBLE));
+    if from >= to {
+        return None;
+    }
+    let mut part = patch::crop(
+        focus,
+        Area::new(
+            focus.x,
+            focus.y + (from - top) as i32,
+            focus.x + focus.width as i32,
+            focus.y + (to - top) as i32,
+        ),
+    );
+    part.y = ROWS_Y as i32 + (from - first_row) as i32;
+    patch::flatten(&mut part, backdrop);
+    Some(part)
 }
 
 /// A continuation arrow at `x`, `y`, pointing left (`dir` -1) or right (1).

@@ -74,12 +74,16 @@ pub struct Shadow {
 }
 
 /// A transparent bitmap `width` by `height` pixels that the interface is
-/// drawn into. Coordinates are pixels from the top left. Anything drawn
-/// outside the bitmap is clipped.
+/// drawn into. Coordinates are pixels from the top left, or, on a
+/// [`Canvas::window`], from the top left of the drawing it is a window on.
+/// Anything drawn outside the bitmap is clipped.
 pub struct Canvas {
     pixmap: Pixmap,
     /// Where its top left goes on the screen.
     origin: (i32, i32),
+    /// The drawing's coordinates of the bitmap's top left pixel, other than
+    /// 0, 0 on a [`Canvas::window`].
+    offset: (i32, i32),
 }
 
 impl Canvas {
@@ -89,6 +93,7 @@ impl Canvas {
         Self {
             pixmap,
             origin: (0, 0),
+            offset: (0, 0),
         }
     }
 
@@ -125,6 +130,28 @@ impl Canvas {
         }
     }
 
+    /// A transparent canvas showing the `width` by `height` pixels at `x`,
+    /// `y` of a larger drawing, in the drawing's coordinates, so the code
+    /// that draws the whole can draw a part of it ([`patch`](super::patch)).
+    pub fn window(x: i32, y: i32, width: u32, height: u32) -> Self {
+        Self {
+            offset: (x, y),
+            ..Self::new(width, height)
+        }
+    }
+
+    /// The bitmap's coordinates of the drawing's `x`, `y`. Rectangles are
+    /// moved this way rather than by a transform, which would anti-alias
+    /// their edges differently.
+    fn local(&self, x: f32, y: f32) -> (f32, f32) {
+        (x - self.offset.0 as f32, y - self.offset.1 as f32)
+    }
+
+    /// What takes a path's drawing coordinates to bitmap pixels.
+    fn shift(&self) -> Transform {
+        Transform::from_translate(-self.offset.0 as f32, -self.offset.1 as f32)
+    }
+
     pub fn width(&self) -> u32 {
         self.pixmap.width()
     }
@@ -133,8 +160,16 @@ impl Canvas {
         self.pixmap.height()
     }
 
+    /// Whether any of the rectangle from `left`, `top` to `right`, `bottom`
+    /// is on the bitmap, so drawing it can be left out when not.
+    pub fn shows(&self, left: f32, top: f32, right: f32, bottom: f32) -> bool {
+        let (x, y) = (self.offset.0 as f32, self.offset.1 as f32);
+        right > x && bottom > y && left < x + self.width() as f32 && top < y + self.height() as f32
+    }
+
     /// Fills a rectangle. An empty or negative one draws nothing.
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
+        let (x, y) = self.local(x, y);
         if let Some(rect) = Rect::from_xywh(x, y, w, h) {
             self.pixmap
                 .fill_rect(rect, &color.paint(), Transform::identity(), None);
@@ -143,6 +178,7 @@ impl Canvas {
 
     /// Fills a rectangle with a vertical gradient from `top` to `bottom`.
     pub fn fill_gradient(&mut self, x: f32, y: f32, w: f32, h: f32, top: Rgba, bottom: Rgba) {
+        let (x, y) = self.local(x, y);
         let Some(rect) = Rect::from_xywh(x, y, w, h) else {
             return;
         };
@@ -161,7 +197,7 @@ impl Canvas {
             path,
             &vertical(y, h, top, bottom),
             FillRule::Winding,
-            Transform::identity(),
+            self.shift(),
             None,
         );
     }
@@ -197,6 +233,7 @@ impl Canvas {
 
     /// Fills `path`, moved and scaled by `transform`.
     pub fn fill_path(&mut self, path: &Path, color: Rgba, transform: Transform) {
+        let transform = transform.post_concat(self.shift());
         self.pixmap
             .fill_path(path, &color.paint(), FillRule::Winding, transform, None);
     }
@@ -239,12 +276,13 @@ impl Canvas {
             0,
             pixmap.as_ref(),
             &paint,
-            Transform::from_row(sx, 0.0, 0.0, sy, x, y),
+            Transform::from_row(sx, 0.0, 0.0, sy, x, y).post_concat(self.shift()),
             None,
         );
     }
 
-    /// The pixel at `x`, `y` as premultiplied red, green, blue and alpha.
+    /// The pixel at the bitmap's `x`, `y` as premultiplied red, green, blue
+    /// and alpha.
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         self.pixmap
             .pixel(x, y)

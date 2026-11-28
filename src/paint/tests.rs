@@ -1,5 +1,7 @@
 use super::crt::{self, Crt};
+use super::guide::GuideView;
 use super::palette::*;
+use super::patch::{self, Area};
 use super::*;
 use crate::player::Overlay;
 
@@ -475,14 +477,13 @@ fn preview_banner() {
 
 fn sample_guide() -> super::guide::GuideView {
     use super::guide::{GuideCell, GuideRow, GuideView};
-    let cell = |title: &str, left: f32, right: f32, movie: bool, focused: bool| GuideCell {
+    let cell = |title: &str, left: f32, right: f32, movie: bool| GuideCell {
         title: title.into(),
         left,
         right,
         continues_before: left < 0.0,
         continues_after: right > 1.0,
         movie,
-        focused,
     };
     GuideView {
         info: [
@@ -498,39 +499,41 @@ fn sample_guide() -> super::guide::GuideView {
                 number: 2,
                 name: "TOONS".into(),
                 cells: vec![
-                    cell("The Inkwell Hour", 0.0, 0.333, false, false),
-                    cell("Static Pals", 0.333, 1.0, false, false),
+                    cell("The Inkwell Hour", 0.0, 0.333, false),
+                    cell("Static Pals", 0.333, 1.0, false),
                 ],
             },
             GuideRow {
                 number: 3,
                 name: "RIFF".into(),
-                cells: vec![cell("Video Jukebox", -0.5, 1.5, false, false)],
+                cells: vec![cell("Video Jukebox", -0.5, 1.5, false)],
             },
             GuideRow {
                 number: 4,
                 name: "MATINEE".into(),
                 cells: vec![
-                    cell("The Long Coast (1987)", -0.3, 0.94, true, true),
-                    cell("Night Matinee", 0.94, 2.0, true, false),
+                    cell("The Long Coast (1987)", -0.3, 0.94, true),
+                    cell("Night Matinee", 0.94, 2.0, true),
                 ],
             },
             GuideRow {
                 number: 5,
                 name: "LAFF TRACK".into(),
                 cells: vec![
-                    cell("Roommates 2×04", 0.0, 0.333, false, false),
-                    cell("Roommates 2×05", 0.333, 0.667, false, false),
-                    cell("Corner Store", 0.667, 1.0, false, false),
+                    cell("Roommates 2×04", 0.0, 0.333, false),
+                    cell("Roommates 2×05", 0.333, 0.667, false),
+                    cell("Corner Store", 0.667, 1.0, false),
                 ],
             },
         ],
+        // The Long Coast.
+        focus: Some((2, 0)),
     }
 }
 
 #[test]
 fn the_guide_leaves_the_top_right_quarter_clear_for_the_video() {
-    let o = flat(super::guide::draw(&sample_guide()));
+    let o = flat(super::guide::draw_body());
     assert_eq!((o.x, o.y, o.width, o.height), (0, 0, 1920, 1080));
     assert_eq!(at(&o, 1400, 270)[3], 0, "the video's quarter");
     assert_eq!(at(&o, 400, 270)[3], 255, "the info panel");
@@ -540,6 +543,56 @@ fn the_guide_leaves_the_top_right_quarter_clear_for_the_video() {
     assert_eq!((clock.x, clock.y), (96 - 16, 556 - 16));
 }
 
+/// Draws `o` over `screen`, 1920x1080 premultiplied pixels, as MPV does.
+fn composite(screen: &mut [u8], o: &Overlay) {
+    for y in 0..o.height {
+        for x in 0..o.width {
+            let s = ((y * o.width + x) * 4) as usize;
+            let (sx, sy) = (x as i32 + o.x, y as i32 + o.y);
+            if !(0..1920).contains(&sx) || !(0..1080).contains(&sy) {
+                continue;
+            }
+            let d = ((sy * 1920 + sx) * 4) as usize;
+            let a = u32::from(o.bgra[s + 3]);
+            for c in 0..4 {
+                let under = (u32::from(screen[d + c]) * (255 - a) + 127) / 255;
+                screen[d + c] = (u32::from(o.bgra[s + c]) + under).min(255) as u8;
+            }
+        }
+    }
+}
+
+/// The guide's overlays as the run loop shows them, bottom layer first, with
+/// the rows scrolled to `first_row`.
+fn guide_layers(view: &GuideView, level: Crt, first_row: u32) -> Vec<Overlay> {
+    use super::guide;
+    let body = finish(guide::draw_body(), level);
+    let header = guide::draw_header(view, level);
+    let mut backdrop = guide::backdrop(&body);
+    guide::under_rows(&mut backdrop, &header);
+    let clock = finish(guide::draw_clock("21:16:20"), level);
+    let mut layers = vec![body, header, clock, shown_rows(view, level, first_row)];
+    let focus = guide::focus_row(view, first_row)
+        .and_then(|row| guide::draw_focus(view, row, level))
+        .and_then(|cell| guide::place_focus(&cell, &backdrop, first_row));
+    layers.extend(focus);
+    layers.push(guide::draw_info(&view.info, level));
+    layers
+}
+
+/// The part of the rows' bitmap on screen when it shows from `first_row`.
+fn shown_rows(view: &GuideView, level: Crt, first_row: u32) -> Overlay {
+    let rows = finish(super::guide::draw_rows(&view.rows), level);
+    let height = super::guide::VISIBLE.min(rows.height - first_row);
+    let top = rows.y + first_row as i32;
+    let mut part = patch::crop(
+        &rows,
+        Area::new(rows.x, top, rows.x + rows.width as i32, top + height as i32),
+    );
+    part.y = rows.y;
+    part
+}
+
 /// Writes the guide over a sample picture to `SURFCULT_PAINT_PREVIEW`, as
 /// the TV would show it, with the pass at Heavy.
 #[test]
@@ -547,28 +600,15 @@ fn preview_guide() {
     let Some(dir) = std::env::var_os("SURFCULT_PAINT_PREVIEW") else {
         return;
     };
-    let body = finish(super::guide::draw(&sample_guide()), Crt::Heavy);
-    let clock = finish(super::guide::draw_clock("21:16:20"), Crt::Heavy);
-    let rows = finish(super::guide::draw_rows(&sample_guide().rows), Crt::Heavy);
+    let layers = guide_layers(&sample_guide(), Crt::Heavy, 0);
     // The picture: a sunset in the top-right quarter, black elsewhere.
     let mut scene = Canvas::new(1920, 1080);
     scene.fill_rect(0.0, 0.0, 1920.0, 1080.0, Rgba::hex(0x000000));
     let (top, bottom) = (Rgba::hex(0xff9a5a), Rgba::hex(0x1f5f8f));
     scene.fill_gradient(960.0, 0.0, 960.0, 540.0, top, bottom);
     let mut rgba = scene.to_overlay(0, 0).bgra;
-    for o in [&body, &clock, &rows] {
-        for y in 0..o.height {
-            for x in 0..o.width {
-                let s = ((y * o.width + x) * 4) as usize;
-                let (sx, sy) = (x as i32 + o.x, y as i32 + o.y);
-                let d = ((sy * 1920 + sx) * 4) as usize;
-                let a = u32::from(o.bgra[s + 3]);
-                for c in 0..3 {
-                    let under = u32::from(rgba[d + c]) * (255 - a) / 255;
-                    rgba[d + c] = (u32::from(o.bgra[s + c]) + under).min(255) as u8;
-                }
-            }
-        }
+    for o in &layers {
+        composite(&mut rgba, o);
     }
     rgba.as_chunks_mut::<4>()
         .0
@@ -578,6 +618,141 @@ fn preview_guide() {
     let png = tiny_skia::Pixmap::from_vec(rgba, size).unwrap();
     let file = std::path::PathBuf::from(dir).join("guide-heavy.png");
     std::fs::write(file, png.encode_png().unwrap()).unwrap();
+}
+
+/// A screen with a flat picture in the video's quarter and black elsewhere,
+/// with `layers` drawn over it.
+fn screen_of(layers: &[Overlay]) -> Vec<u8> {
+    let mut screen = [0, 0, 0, 255].repeat(1920 * 1080);
+    for y in 0..540 {
+        for x in 960..1920 {
+            screen[(y * 1920 + x) * 4..][..3].copy_from_slice(&[143, 95, 31]);
+        }
+    }
+    for o in layers {
+        composite(&mut screen, o);
+    }
+    screen
+}
+
+/// The guide as one drawing per part, each passed whole: what the layers
+/// must add up to.
+fn whole_guide(view: &GuideView, level: Crt, first_row: u32) -> Vec<u8> {
+    use super::guide;
+    let body = finish(guide::draw_whole(view), level);
+    let clock = finish(guide::draw_clock("21:16:20"), level);
+    let rows = finish(guide::draw_whole_rows(view), level);
+    let height = guide::VISIBLE.min(rows.height - first_row);
+    let top = rows.y + first_row as i32;
+    let mut part = patch::crop(
+        &rows,
+        Area::new(rows.x, top, rows.x + rows.width as i32, top + height as i32),
+    );
+    part.y = rows.y;
+    screen_of(&[body, clock, part])
+}
+
+/// How many pixels differ between two screens, and by how much at most.
+fn difference(a: &[u8], b: &[u8]) -> (usize, u8) {
+    let mut pixels = 0;
+    let mut most = 0;
+    for (p, q) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        let apart = p.iter().zip(q).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        if apart > 0 {
+            pixels += 1;
+            most = most.max(apart);
+        }
+    }
+    (pixels, most)
+}
+
+/// Six channels and the first four again, as the run loop gives them when
+/// they scroll, with `focus`.
+fn tall_guide(focus: (usize, usize)) -> GuideView {
+    let mut view = sample_guide();
+    for number in [6, 7] {
+        let mut row = view.rows[number as usize - 6 + 2].clone();
+        row.number = number;
+        view.rows.push(row);
+    }
+    view.rows.extend_from_within(..4);
+    view.focus = Some(focus);
+    view
+}
+
+/// Asserts that the guide's layers add up to the whole guide, give or take a
+/// rounding.
+fn assert_layers_match(view: &GuideView, level: Crt, first_row: u32) {
+    let layers = screen_of(&guide_layers(view, level, first_row));
+    let (pixels, most) = difference(&layers, &whole_guide(view, level, first_row));
+    assert!(
+        most <= 2,
+        "{level:?}, focus {:?} at row {first_row}: {pixels} pixels differ, by up to {most}",
+        view.focus
+    );
+}
+
+#[test]
+fn the_guide_s_layers_look_like_the_whole_guide_passed_at_once() {
+    // The first channel come round again, its focus from the repeated rows.
+    assert_layers_match(
+        &tall_guide((0, 1)),
+        Crt::Heavy,
+        4 * super::guide::PITCH + 40,
+    );
+}
+
+/// Every level, every cell in focus and a long title, then whole loops of the
+/// scroll. Run it after changing the guide's drawing or the CRT pass.
+#[test]
+#[ignore = "slow in a debug build: cargo test --release --lib paint:: -- --ignored"]
+fn the_guide_s_layers_match_in_every_case() {
+    // A long title, to bring the info panel's glow to its edges.
+    let mut long = sample_guide();
+    long.info[1] = "“A Very Long Title About Nothing In Particular, Part Two”".into();
+    let mut cases = vec![long];
+    for (r, row) in sample_guide().rows.iter().enumerate() {
+        for i in 0..row.cells.len() {
+            let mut view = sample_guide();
+            view.focus = Some((r, i));
+            cases.push(view);
+        }
+    }
+    for level in [Crt::Heavy, Crt::Light, Crt::Off] {
+        for view in &cases {
+            assert_layers_match(view, level, 0);
+        }
+    }
+    // The first channel, a middle one and the last, through a whole loop.
+    for focus in [(0, 1), (3, 2), (5, 0)] {
+        let view = tall_guide(focus);
+        for first_row in (0..6 * super::guide::PITCH).step_by(20) {
+            assert_layers_match(&view, Crt::Heavy, first_row);
+        }
+    }
+}
+
+#[test]
+fn a_focus_off_screen_shows_nothing() {
+    use super::guide;
+    let view = tall_guide((5, 0));
+    let body = flat(guide::draw_body());
+    let backdrop = guide::backdrop(&body);
+    assert_eq!(guide::focus_row(&view, 0), None);
+    assert_eq!(guide::focus_row(&view, 3 * guide::PITCH), Some(5));
+    let cell = guide::draw_focus(&view, 5, Crt::Off).unwrap();
+    assert_eq!(guide::place_focus(&cell, &backdrop, 0), None);
+    let part = guide::place_focus(&cell, &backdrop, 3 * guide::PITCH).unwrap();
+    assert!(part.y >= 660 && part.y + part.height as i32 <= 660 + guide::VISIBLE as i32);
+    assert!(part.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+}
+
+#[test]
+fn the_menu_s_layers_look_like_the_whole_menu_passed_at_once() {
+    let level = Crt::Heavy;
+    let whole = finish(super::menu::draw_whole(&sample_menu()), level);
+    let (pixels, most) = difference(&menu_screen(&sample_menu(), level), &whole.bgra);
+    assert!(most <= 2, "{pixels} pixels differ, by up to {most}");
 }
 
 #[test]
@@ -606,9 +781,16 @@ fn sample_menu() -> super::menu::MenuView {
 
 #[test]
 fn the_menu_covers_the_whole_screen() {
-    let o = flat(super::menu::draw(&sample_menu()));
+    let o = flat(super::menu::draw_background(&sample_menu()));
     assert_eq!((o.x, o.y, o.width, o.height), (0, 0, 1920, 1080));
     assert!(o.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+}
+
+/// The menu's two layers as the screen shows them.
+fn menu_screen(view: &super::menu::MenuView, level: Crt) -> Vec<u8> {
+    let mut background = finish(super::menu::draw_background(view), level);
+    composite(&mut background.bgra, &super::menu::draw_list(view, level));
+    background.bgra
 }
 
 /// Writes the menu to `SURFCULT_PAINT_PREVIEW` with the pass at Heavy.
@@ -617,13 +799,12 @@ fn preview_menu() {
     let Some(dir) = std::env::var_os("SURFCULT_PAINT_PREVIEW") else {
         return;
     };
-    let o = finish(super::menu::draw(&sample_menu()), Crt::Heavy);
-    let mut rgba = o.bgra.clone();
+    let mut rgba = menu_screen(&sample_menu(), Crt::Heavy);
     rgba.as_chunks_mut::<4>()
         .0
         .iter_mut()
         .for_each(|p| p.swap(0, 2));
-    let size = tiny_skia::IntSize::from_wh(o.width, o.height).unwrap();
+    let size = tiny_skia::IntSize::from_wh(1920, 1080).unwrap();
     let png = tiny_skia::Pixmap::from_vec(rgba, size).unwrap();
     let file = std::path::PathBuf::from(dir).join("menu-heavy.png");
     std::fs::write(file, png.encode_png().unwrap()).unwrap();

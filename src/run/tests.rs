@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
+use super::guide::SCROLL_EVERY_MS;
 use super::*;
 use crate::clips::{ProbeError, Prober};
 use crate::config::Tz;
@@ -1286,15 +1287,41 @@ fn guide_commands(commands: &[Command]) -> Vec<Command> {
             Command::ShowOverlay { id, .. }
             | Command::ShowOverlayRows { id, .. }
             | Command::ScrollOverlay { id, .. }
-            | Command::ClearOverlay(id) => {
-                *id == GUIDE_LAYER || *id == GUIDE_CLOCK_LAYER || *id == GUIDE_ROWS_LAYER
-            }
+            | Command::ClearOverlay(id) => GUIDE_LAYERS.contains(id),
             Command::SetVideoArea(_) => true,
             _ => false,
         })
         .cloned()
         .collect()
 }
+
+/// What each command did to a guide layer, in order: `+` sent a bitmap, `>`
+/// scrolled one and `-` cleared one.
+fn guide_draws(commands: &[Command]) -> Vec<(char, u8)> {
+    guide_commands(commands)
+        .iter()
+        .filter_map(|c| match c {
+            Command::ShowOverlay { id, .. } | Command::ShowOverlayRows { id, .. } => {
+                Some(('+', *id))
+            }
+            Command::ScrollOverlay { id, .. } => Some(('>', *id)),
+            Command::ClearOverlay(id) => Some(('-', *id)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The guide's layers cleared, and the video back on the whole screen.
+fn guide_closed() -> Vec<Command> {
+    GUIDE_LAYERS
+        .map(Command::ClearOverlay)
+        .into_iter()
+        .chain([Command::SetVideoArea(VideoArea::Full)])
+        .collect()
+}
+
+/// What a move of the focus draws.
+const FOCUS_MOVE: [(char, u8); 2] = [('+', GUIDE_FOCUS_LAYER), ('+', GUIDE_INFO_LAYER)];
 
 fn shown(layer: u8, commands: &[Command]) -> usize {
     commands
@@ -1325,14 +1352,23 @@ fn the_guide_key_opens_the_guide_with_the_video_in_the_corner() {
             height: 1080
         }
     );
-    assert_eq!(shown(GUIDE_CLOCK_LAYER, &commands), 1);
+    assert_eq!(
+        guide_draws(&commands),
+        [
+            ('+', GUIDE_LAYER),
+            ('+', GUIDE_HEADER_LAYER),
+            ('+', GUIDE_ROWS_LAYER),
+            ('+', GUIDE_FOCUS_LAYER),
+            ('+', GUIDE_INFO_LAYER),
+            ('+', GUIDE_CLOCK_LAYER),
+        ]
+    );
     // The clock ticks on its own layer; the body is not drawn again.
     rig.step(T + 10_500);
     assert_eq!(guide_commands(&rig.take()), []);
     rig.step(T + 11_000);
     let tick = rig.take();
-    assert_eq!(shown(GUIDE_CLOCK_LAYER, &tick), 1);
-    assert_eq!(shown(GUIDE_LAYER, &tick), 0);
+    assert_eq!(guide_draws(&tick), [('+', GUIDE_CLOCK_LAYER)]);
 }
 
 #[test]
@@ -1345,23 +1381,22 @@ fn up_and_down_move_the_focus_and_ok_tunes_the_focused_channel() {
     rig.take();
     // The focus starts on channel 3, the top row: Up does nothing.
     rig.press(Key::Next, T + 10_200);
-    assert_eq!(shown(GUIDE_LAYER, &rig.take()), 0);
+    assert_eq!(guide_draws(&rig.take()), []);
+    // A move draws the focused cell and the info panel, and no more.
     rig.press(Key::Previous, T + 10_400);
-    assert_eq!(shown(GUIDE_LAYER, &rig.take()), 1);
+    let moved = rig.take();
+    assert_eq!(guide_draws(&moved), FOCUS_MOVE);
+    for command in &moved {
+        if let Command::ShowOverlay { width, height, .. } = command {
+            assert!(width * height < 400_000, "{command:?} is not a small part");
+        }
+    }
     rig.press(Key::Previous, T + 10_600);
     rig.take();
     assert_eq!(rig.tv.channel(), Some(3), "moving the focus does not tune");
     rig.press(Key::Banner, T + 11_000);
     let commands = rig.take();
-    assert_eq!(
-        guide_commands(&commands),
-        [
-            Command::ClearOverlay(GUIDE_LAYER),
-            Command::ClearOverlay(GUIDE_CLOCK_LAYER),
-            Command::ClearOverlay(GUIDE_ROWS_LAYER),
-            Command::SetVideoArea(VideoArea::Full),
-        ]
-    );
+    assert_eq!(guide_commands(&commands), guide_closed());
     assert!(commands.contains(&Command::ShowStatic), "{commands:?}");
     assert_eq!(rig.tv.channel(), Some(7));
 }
@@ -1377,15 +1412,7 @@ fn back_closes_the_guide_without_tuning() {
     rig.take();
     rig.press(Key::Back, T + 11_000);
     let commands = rig.take();
-    assert_eq!(
-        guide_commands(&commands),
-        [
-            Command::ClearOverlay(GUIDE_LAYER),
-            Command::ClearOverlay(GUIDE_CLOCK_LAYER),
-            Command::ClearOverlay(GUIDE_ROWS_LAYER),
-            Command::SetVideoArea(VideoArea::Full),
-        ]
-    );
+    assert_eq!(guide_commands(&commands), guide_closed());
     assert!(!commands.contains(&Command::ShowStatic));
     assert_eq!(rig.tv.channel(), Some(3));
     // Up and Down change channel again once the guide is closed.
@@ -1454,6 +1481,125 @@ fn the_guide_shows_its_rows_from_a_tall_bitmap_and_three_channels_never_scroll()
     );
 }
 
+/// A [`Rig`] with channels 3, 5, 7, 9, 11 and 13, so the guide scrolls.
+fn six_channels() -> Rig {
+    let more: String = [9, 11, 13]
+        .map(|number| {
+            format!(
+                "\n[[channel]]\nnumber = {number}\nname = \"MORE {number}\"\n\
+                 source = {{ jellyfin_collection = \"Cartoons\" }}\nmode = \"sequential\""
+            )
+        })
+        .concat();
+    let mut rig = Rig::build("jellyfin_collection = \"Cartoons\"", false, &more);
+    for n in [3, 5, 7, 9, 11, 13] {
+        rig.write(n, &[program(T - 10 * MIN, T + 50 * MIN, "show", 0)]);
+    }
+    rig
+}
+
+#[test]
+fn moving_past_the_last_row_scrolls_the_rows_without_drawing_them() {
+    let mut rig = six_channels();
+    rig.start();
+    rig.go_live(T);
+    rig.press(Key::Guide, T + 10_000);
+    for i in 1..4 {
+        rig.press(Key::Previous, T + 10_000 + i * 20);
+    }
+    rig.take();
+    // The fifth row comes on screen.
+    rig.press(Key::Previous, T + 10_200);
+    assert_eq!(
+        guide_draws(&rig.take()),
+        [('>', GUIDE_ROWS_LAYER), FOCUS_MOVE[0], FOCUS_MOVE[1]]
+    );
+}
+
+#[test]
+fn the_focus_goes_with_the_rows_when_they_scroll_on_their_own() {
+    let mut rig = six_channels();
+    rig.start();
+    rig.go_live(T);
+    rig.press(Key::Guide, T + 10_000);
+    rig.take();
+    let focus_at = |commands: &[Command]| {
+        commands.iter().rev().find_map(|c| match c {
+            Command::ShowOverlay { id, y, height, .. } if *id == GUIDE_FOCUS_LAYER => {
+                Some((*y, *height))
+            }
+            Command::ClearOverlay(id) if *id == GUIDE_FOCUS_LAYER => Some((0, 0)),
+            _ => None,
+        })
+    };
+    // The first step of the scroll: the focus, on the top row, loses the
+    // 4 pixels that left the screen.
+    rig.step(T + 15_100);
+    let first = rig.take();
+    assert_eq!(
+        guide_draws(&first)[..2],
+        [('>', GUIDE_ROWS_LAYER), ('+', GUIDE_FOCUS_LAYER)]
+    );
+    assert_eq!(shown(GUIDE_INFO_LAYER, &first), 0);
+    assert_eq!(focus_at(&first), Some((660, 106)));
+    // Once the row and its glow have gone, so has the focus.
+    rig.step(T + 18_000);
+    assert_eq!(focus_at(&rig.take()), Some((0, 0)));
+    // The channel comes round again at the bottom, in the repeated rows.
+    // 92 steps in the screen starts at row 368 of the bitmap; the copy is at
+    // row 552, its glow 24 above that.
+    rig.step(T + 15_000 + 92 * SCROLL_EVERY_MS);
+    assert_eq!(focus_at(&rig.take()), Some((660 + 528 - 368, 134)));
+    // A key stops the scroll: the focus is back where it was.
+    rig.press(Key::Previous, T + 25_000);
+    assert_eq!(focus_at(&rig.take()), Some((660, 110)));
+}
+
+#[test]
+fn a_new_crt_filter_draws_the_open_guide_again() {
+    let mut rig = Rig::new();
+    hour_everywhere(&mut rig);
+    rig.start();
+    rig.go_live(T);
+    rig.press(Key::Guide, T + 10_000);
+    rig.take();
+    rig.tv
+        .admin(AdminCommand::SetCrt(Crt::Light), T + 10_100, &mut rig.store);
+    rig.step(T + 10_100);
+    let commands = rig.take();
+    for layer in GUIDE_LAYERS {
+        assert!(
+            guide_draws(&commands).contains(&('+', layer)),
+            "layer {layer}: {commands:?}"
+        );
+    }
+}
+
+#[test]
+fn a_new_library_reaches_the_open_guide_at_the_next_move() {
+    let mut rig = Rig::new();
+    hour_everywhere(&mut rig);
+    rig.start();
+    rig.go_live(T);
+    rig.press(Key::Guide, T + 10_000);
+    rig.take();
+    let written = SyncReport {
+        items: 5,
+        collections: 1,
+        skipped: 0,
+        written: true,
+        changes: LibraryChanges::default(),
+    };
+    rig.tv.synced(T + 10_100, &mut rig.store, Ok(written));
+    rig.step(T + 10_120);
+    assert_eq!(guide_draws(&rig.take()), []);
+    rig.press(Key::Previous, T + 10_200);
+    assert!(
+        guide_draws(&rig.take()).contains(&('+', GUIDE_ROWS_LAYER)),
+        "the rows are read and drawn again"
+    );
+}
+
 fn menu_shown(commands: &[Command]) -> usize {
     shown(MENU_LAYER, commands)
 }
@@ -1468,6 +1614,7 @@ fn the_menu_key_opens_the_picture_menu_and_ok_steps_the_crt_filter() {
     rig.press(Key::Menu, T + 10_000);
     let commands = rig.take();
     assert_eq!(menu_shown(&commands), 1);
+    assert_eq!(shown(MENU_LIST_LAYER, &commands), 1);
     assert!(commands.contains(&Command::ClearBanner), "{commands:?}");
     // The rig starts at Off (its settings): OK goes on to Heavy.
     rig.press(Key::Banner, T + 11_000);
@@ -1490,7 +1637,13 @@ fn the_menu_key_opens_the_picture_menu_and_ok_steps_the_crt_filter() {
     assert_eq!(rig.take(), []);
     assert_eq!(rig.tv.channel(), Some(3));
     rig.press(Key::Back, T + 14_000);
-    assert_eq!(rig.take(), [Command::ClearOverlay(MENU_LAYER)]);
+    assert_eq!(
+        rig.take(),
+        [
+            Command::ClearOverlay(MENU_LIST_LAYER),
+            Command::ClearOverlay(MENU_LAYER),
+        ]
+    );
     // Closed: Up changes channel again.
     rig.press(Key::Next, T + 15_000);
     assert_eq!(rig.tv.channel(), Some(5));
@@ -1514,7 +1667,8 @@ fn the_guide_key_in_the_menu_closes_it_and_opens_the_guide() {
     rig.take();
     rig.press(Key::Guide, T + 11_000);
     let commands = rig.take();
-    assert_eq!(commands[0], Command::ClearOverlay(MENU_LAYER));
+    assert_eq!(commands[0], Command::ClearOverlay(MENU_LIST_LAYER));
+    assert_eq!(commands[1], Command::ClearOverlay(MENU_LAYER));
     assert!(commands.contains(&Command::SetVideoArea(VideoArea::TopRight)));
 }
 
@@ -1537,16 +1691,24 @@ fn right_and_left_move_the_guide_through_time() {
     rig.go_live(T);
     rig.press(Key::Guide, T + 10_000);
     rig.take();
+    // The slot times, the rows, the focus and the info panel; not the body.
+    let shifted = [
+        ('+', GUIDE_HEADER_LAYER),
+        ('+', GUIDE_ROWS_LAYER),
+        ('+', GUIDE_FOCUS_LAYER),
+        ('+', GUIDE_INFO_LAYER),
+    ];
+    let drawn = |commands: Vec<Command>| -> Vec<(char, u8)> {
+        let mut drawn = guide_draws(&commands);
+        drawn.retain(|(_, layer)| *layer != GUIDE_CLOCK_LAYER);
+        drawn
+    };
     rig.press(Key::Right, T + 10_200);
-    assert_eq!(
-        shown(GUIDE_LAYER, &rig.take()),
-        1,
-        "drawn for the next half hour"
-    );
+    assert_eq!(drawn(rig.take()), shifted, "drawn for the next half hour");
     rig.press(Key::Left, T + 10_400);
-    assert_eq!(shown(GUIDE_LAYER, &rig.take()), 1, "and back");
+    assert_eq!(drawn(rig.take()), shifted, "and back");
     rig.press(Key::Left, T + 10_600);
-    assert_eq!(shown(GUIDE_LAYER, &rig.take()), 0, "not before now");
+    assert_eq!(drawn(rig.take()), [], "not before now");
     assert_eq!(rig.tv.channel(), Some(3));
 }
 
