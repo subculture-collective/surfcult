@@ -60,30 +60,54 @@ impl Font {
         let scale = self.scale(px);
         let mut width = 0.0;
         let mut count = 0usize;
-        for ch in text.chars() {
-            if let Some(id) = self.face.glyph_index(ch) {
-                width += f32::from(self.face.glyph_hor_advance(id).unwrap_or(0)) * scale;
-                count += 1;
-            }
+        for advance in text.chars().filter_map(|ch| self.advance(ch, scale)) {
+            width += advance;
+            count += 1;
         }
-        width + tracking * count.saturating_sub(1) as f32
+        tracked(width, count, tracking)
+    }
+
+    /// How far `ch` moves the pen at `scale`, or `None` when the font lacks
+    /// it.
+    fn advance(&self, ch: char, scale: f32) -> Option<f32> {
+        let id = self.face.glyph_index(ch)?;
+        Some(f32::from(self.face.glyph_hor_advance(id).unwrap_or(0)) * scale)
     }
 
     /// `text`, or as much of it as fits in `max_width` followed by an
-    /// ellipsis.
+    /// ellipsis, with no space before the ellipsis. Empty when not even the
+    /// ellipsis fits.
     pub fn fit(&self, text: &str, px: f32, tracking: f32, max_width: f32) -> String {
         if self.width(text, px, tracking) <= max_width {
             return text.to_string();
         }
-        let mut cut: String = text.to_string();
-        while !cut.is_empty() {
-            cut.pop();
-            let candidate = format!("{}…", cut.trim_end());
-            if self.width(&candidate, px, tracking) <= max_width {
-                return candidate;
+        let scale = self.scale(px);
+        let ellipsis = self.advance('…', scale);
+        // The advances read so far and how many there are.
+        let (mut width, mut count) = (0.0, 0usize);
+        // The same without trailing spaces, after where that part ends.
+        let mut trimmed = (0, 0.0, 0usize);
+        let mut longest = None;
+        for (at, ch) in text.char_indices() {
+            // Try the cut before `ch`. Every cut is tried, because negative
+            // tracking can make a longer one narrower.
+            let (end, mut cut_width, mut cut_count) = trimmed;
+            if let Some(advance) = ellipsis {
+                cut_width += advance;
+                cut_count += 1;
+            }
+            if tracked(cut_width, cut_count, tracking) <= max_width {
+                longest = Some(end);
+            }
+            if let Some(advance) = self.advance(ch, scale) {
+                width += advance;
+                count += 1;
+            }
+            if !ch.is_whitespace() {
+                trimmed = (at + ch.len_utf8(), width, count);
             }
         }
-        String::new()
+        longest.map_or_else(String::new, |end| format!("{}…", &text[..end]))
     }
 
     /// The outline of `text` at `px` with its baseline starting at `x`,
@@ -113,6 +137,12 @@ impl Font {
         }
         pen.builder.finish()
     }
+}
+
+/// The width of a line of `count` characters whose advances add up to
+/// `advances`, with `tracking` between each two.
+fn tracked(advances: f32, count: usize, tracking: f32) -> f32 {
+    advances + tracking * count.saturating_sub(1) as f32
 }
 
 /// Turns font units into a path on the canvas: scaled, flipped (fonts point
@@ -158,3 +188,6 @@ impl OutlineBuilder for Pen {
         self.builder.close();
     }
 }
+
+#[cfg(test)]
+mod tests;

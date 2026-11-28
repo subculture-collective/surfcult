@@ -13,6 +13,11 @@ fn opaque(width: u32, height: u32, bgra: [u8; 4]) -> Overlay {
     }
 }
 
+/// A drawing as an overlay, with no CRT pass.
+fn flat(canvas: Canvas) -> Overlay {
+    finish(canvas, Crt::Off)
+}
+
 fn at(o: &Overlay, x: u32, y: u32) -> [u8; 4] {
     let i = ((y * o.width + x) * 4) as usize;
     o.bgra[i..i + 4].try_into().unwrap()
@@ -327,7 +332,7 @@ fn the_mark_fills_its_grid_box() {
 fn the_watermark_sits_96_from_the_right_and_86_from_the_top() {
     use super::watermark::{Form, MARGIN, draw};
     for (form, height) in [(Form::Beside, 72), (Form::Under, 100)] {
-        let o = draw(form);
+        let o = flat(draw(form));
         let m = MARGIN as i32;
         // The bitmap is the bug, its 3-pixel shadow and the glow margin.
         let bug = o.height as i32 - 3 - 2 * m;
@@ -339,7 +344,7 @@ fn the_watermark_sits_96_from_the_right_and_86_from_the_top() {
         let top = (o.width * MARGIN * 4) as usize;
         assert!(o.bgra[..top].iter().all(|&b| b == 0));
     }
-    assert!(draw(Form::Beside).width > draw(Form::Under).width);
+    assert!(draw(Form::Beside).width() > draw(Form::Under).width());
 }
 
 #[test]
@@ -362,8 +367,7 @@ fn preview_watermark() {
     let dir = std::path::PathBuf::from(dir);
     for (name, form) in [("beside", Form::Beside), ("under", Form::Under)] {
         for (level_name, level) in [("heavy", Crt::Heavy), ("off", Crt::Off)] {
-            let mut bug = draw(form);
-            crt::apply(&mut bug, level);
+            let mut bug = finish(draw(form), level);
             fade(&mut bug, OPACITY);
             // A sunset-coloured picture behind the corner of the screen.
             let (w, h) = (bug.width + 80, bug.height + 40);
@@ -526,13 +530,13 @@ fn sample_guide() -> super::guide::GuideView {
 
 #[test]
 fn the_guide_leaves_the_top_right_quarter_clear_for_the_video() {
-    let o = super::guide::draw(&sample_guide());
+    let o = flat(super::guide::draw(&sample_guide()));
     assert_eq!((o.x, o.y, o.width, o.height), (0, 0, 1920, 1080));
     assert_eq!(at(&o, 1400, 270)[3], 0, "the video's quarter");
     assert_eq!(at(&o, 400, 270)[3], 255, "the info panel");
     assert_eq!(at(&o, 1400, 800)[3], 255, "the grid");
     assert!(premultiplied(&o));
-    let clock = super::guide::draw_clock("21:16:20");
+    let clock = flat(super::guide::draw_clock("21:16:20"));
     assert_eq!((clock.x, clock.y), (96 - 16, 556 - 16));
 }
 
@@ -543,12 +547,9 @@ fn preview_guide() {
     let Some(dir) = std::env::var_os("SURFCULT_PAINT_PREVIEW") else {
         return;
     };
-    let mut body = super::guide::draw(&sample_guide());
-    crt::apply(&mut body, Crt::Heavy);
-    let mut clock = super::guide::draw_clock("21:16:20");
-    crt::apply(&mut clock, Crt::Heavy);
-    let mut rows = super::guide::draw_rows(&sample_guide().rows);
-    crt::apply(&mut rows, Crt::Heavy);
+    let body = finish(super::guide::draw(&sample_guide()), Crt::Heavy);
+    let clock = finish(super::guide::draw_clock("21:16:20"), Crt::Heavy);
+    let rows = finish(super::guide::draw_rows(&sample_guide().rows), Crt::Heavy);
     // The picture: a sunset in the top-right quarter, black elsewhere.
     let mut scene = Canvas::new(1920, 1080);
     scene.fill_rect(0.0, 0.0, 1920.0, 1080.0, Rgba::hex(0x000000));
@@ -582,7 +583,7 @@ fn preview_guide() {
 #[test]
 fn the_rows_are_one_bitmap_92_pixels_a_row_at_the_grid() {
     use super::guide::{PITCH, VISIBLE, draw_rows};
-    let rows = draw_rows(&sample_guide().rows);
+    let rows = flat(draw_rows(&sample_guide().rows));
     assert_eq!((rows.x, rows.y, rows.width), (96, 660, 1728));
     assert_eq!(rows.height, 4 * PITCH);
     assert_eq!(VISIBLE, 4 * PITCH);
@@ -605,7 +606,7 @@ fn sample_menu() -> super::menu::MenuView {
 
 #[test]
 fn the_menu_covers_the_whole_screen() {
-    let o = super::menu::draw(&sample_menu());
+    let o = flat(super::menu::draw(&sample_menu()));
     assert_eq!((o.x, o.y, o.width, o.height), (0, 0, 1920, 1080));
     assert!(o.bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
 }
@@ -616,8 +617,7 @@ fn preview_menu() {
     let Some(dir) = std::env::var_os("SURFCULT_PAINT_PREVIEW") else {
         return;
     };
-    let mut o = super::menu::draw(&sample_menu());
-    crt::apply(&mut o, Crt::Heavy);
+    let o = finish(super::menu::draw(&sample_menu()), Crt::Heavy);
     let mut rgba = o.bgra.clone();
     rgba.as_chunks_mut::<4>()
         .0
@@ -648,7 +648,7 @@ fn cover(side: u32, rgb: u32) -> Image {
 
 #[test]
 fn the_cover_card_fills_the_screen_with_the_cover_centred() {
-    let card = now_playing::card(&song(), Some(&cover(300, 0x00ff00)));
+    let card = flat(now_playing::card(&song(), Some(&cover(300, 0x00ff00))));
 
     assert_eq!(
         (card.x, card.y, card.width, card.height),
@@ -675,12 +675,12 @@ fn a_cover_keeps_its_shape_and_a_missing_one_shows_the_mark() {
     let mut wide = Canvas::new(400, 200);
     wide.fill_rect(0.0, 0.0, 400.0, 200.0, Rgba::hex(0xff0000));
     let wide = Image::decode_png(&wide.png()).unwrap();
-    let card = now_playing::card(&song(), Some(&wide));
+    let card = flat(now_playing::card(&song(), Some(&wide)));
     // 440 by 220, centred in the box.
     assert_eq!(at(&card, 960, 96 + 220), [0, 0, 255, 255]);
     assert_ne!(at(&card, 960, 96 + 20), [0, 0, 255, 255]);
 
-    let bare = now_playing::card(&song(), None);
+    let bare = flat(now_playing::card(&song(), None));
     let yellow = [YELLOW.b, YELLOW.g, YELLOW.r, 255];
     let marked = (96..536)
         .flat_map(|y| (740..1180).map(move |x| (x, y)))
@@ -690,7 +690,7 @@ fn a_cover_keeps_its_shape_and_a_missing_one_shows_the_mark() {
 
 #[test]
 fn the_now_playing_line_sits_across_the_top() {
-    let line = now_playing::line(&song());
+    let line = flat(now_playing::line(&song()));
 
     assert_eq!((line.x, line.y), (80, 38));
     assert!(line.width < 1920 && line.height < 120);
@@ -735,9 +735,10 @@ fn preview_now_playing() {
         png.save_png(dir.join(format!("now-playing-{name}.png")))
             .unwrap();
     };
-    let mut card = now_playing::card(&song(), Some(&sample));
-    crt::apply(&mut card, Crt::Heavy);
-    write("cover", &card);
-    write("bare", &now_playing::card(&long, None));
-    write("line", &now_playing::line(&song()));
+    write(
+        "cover",
+        &finish(now_playing::card(&song(), Some(&sample)), Crt::Heavy),
+    );
+    write("bare", &flat(now_playing::card(&long, None)));
+    write("line", &flat(now_playing::line(&song())));
 }

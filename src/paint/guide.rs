@@ -15,7 +15,6 @@ use tiny_skia::PathBuilder;
 
 use super::palette::*;
 use super::{Canvas, Font, Rgba, Shadow};
-use crate::player::Overlay;
 
 /// The number of channel rows on screen.
 pub const ROWS: usize = 4;
@@ -113,10 +112,10 @@ fn centred(
     );
 }
 
-/// The guide as a full-screen overlay, before the CRT pass, with the
+/// The guide as a full-screen canvas for [`finish`](super::finish), with the
 /// top-right quarter clear for the video and the clock cell left to
 /// [`draw_clock`].
-pub fn draw(view: &GuideView) -> Overlay {
+pub fn draw(view: &GuideView) -> Canvas {
     let font = Font::archivo();
     let (sw, sh) = SCREEN;
     let mut c = Canvas::new(sw as u32, sh as u32);
@@ -173,22 +172,18 @@ pub fn draw(view: &GuideView) -> Overlay {
 
     // The video's quarter is cleared last, so nothing drawn above spills
     // into it.
-    let mut o = c.to_overlay(0, 0);
-    let (qw, qh) = ((sw / 2.0) as usize, (sh / 2.0) as usize);
-    for y in 0..qh {
-        let start = (y * sw as usize + qw) * 4;
-        o.bgra[start..start + qw * 4].fill(0);
-    }
-    o
+    let (qw, qh) = ((sw / 2.0) as u32, (sh / 2.0) as u32);
+    c.clear_rect(qw, 0, qw, qh);
+    c
 }
 
-/// The channel rows, one under another, as one overlay with its top left
+/// The channel rows, one under another, as one canvas with its top left
 /// at the first row's place on the screen. The guide shows [`VISIBLE`] rows
 /// of it at a time with `Player::show_overlay_rows` and scrolls through the
 /// rest with `Player::scroll_overlay`. Rows are [`PITCH`] pixels apart, a
 /// multiple of 4, so scrolling by whole rows keeps the CRT pass's scanlines
 /// on the screen's rows.
-pub fn draw_rows(rows: &[GuideRow]) -> Overlay {
+pub fn draw_rows(rows: &[GuideRow]) -> Canvas {
     let font = Font::archivo();
     let slots_x = CHANNEL_W + GAP;
     let slots_w = GRID_W - CHANNEL_W - GAP;
@@ -257,7 +252,7 @@ pub fn draw_rows(rows: &[GuideRow]) -> Overlay {
         }
     }
 
-    c.to_overlay(GRID_X as i32, ROWS_Y as i32)
+    c.at(GRID_X as i32, ROWS_Y as i32)
 }
 
 /// A continuation arrow at `x`, `y`, pointing left (`dir` -1) or right (1).
@@ -274,8 +269,8 @@ fn arrow(c: &mut Canvas, x: f32, y: f32, dir: f32) {
 }
 
 /// The clock cell at the head of the grid, showing `clock`, as its own
-/// small overlay.
-pub fn draw_clock(clock: &str) -> Overlay {
+/// small canvas at its place.
+pub fn draw_clock(clock: &str) -> Canvas {
     let vcr = Font::vcr();
     let m = MARGIN as f32;
     let mut c = Canvas::new(
@@ -296,7 +291,7 @@ pub fn draw_clock(clock: &str) -> Overlay {
         WHITE,
         shadow(),
     );
-    c.to_overlay(
+    c.at(
         GRID_X as i32 - MARGIN as i32,
         HEADER_Y as i32 - MARGIN as i32,
     )
