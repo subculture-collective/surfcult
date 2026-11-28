@@ -15,11 +15,16 @@ pub const CRT_SETTING: &str = "crt";
 pub(super) struct Menu {
     /// Whether the menu needs drawing again.
     pub(super) stale: bool,
+    /// The CRT level of the background on screen, once one is.
+    pub(super) background: Option<Crt>,
 }
 
 impl Menu {
     pub(super) fn new() -> Self {
-        Self { stale: true }
+        Self {
+            stale: true,
+            background: None,
+        }
     }
 
     /// What the menu shows with the CRT filter at `crt`.

@@ -3,11 +3,17 @@
 //! the mark and an ochre heading band, a list panel of settings with the
 //! focused row in the focus colour and yellow, a line describing the focused
 //! setting, and the remote's keys along the bottom.
+//!
+//! It is drawn as two overlays: the background ([`draw_background`]), which
+//! no setting changes, and the list with the line under it ([`draw_list`]),
+//! a patch ([`patch`](super::patch)) over it.
 
 use tiny_skia::{PathBuilder, Transform};
 
 use super::palette::*;
-use super::{Canvas, Font, Shadow, mark};
+use super::patch::{self, Area, REACH};
+use super::{Canvas, Crt, Font, Shadow, mark};
+use crate::player::Overlay;
 
 /// What the menu shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +37,11 @@ const HEAD_H: f32 = 76.0;
 const LIST_Y: f32 = 200.0;
 const ROW_H: f32 = 76.0;
 const PAD: f32 = 16.0;
+const SCREEN: (u32, u32) = (1920, 1080);
+/// From the list's bottom to the baseline of the line under it.
+const HELP_DROP: f32 = 70.0;
+/// How far that line and its shadow reach below the baseline.
+const HELP_DESCENT: f32 = 16.0;
 
 fn shadow() -> Option<Shadow> {
     Some(Shadow {
@@ -40,11 +51,10 @@ fn shadow() -> Option<Shadow> {
     })
 }
 
-/// The menu as a full-screen canvas, for [`finish`](super::finish).
-pub fn draw(view: &MenuView) -> Canvas {
+/// The field, the heading and the keys: all but the list and its line.
+fn paint_background(c: &mut Canvas, view: &MenuView) {
     let font = Font::archivo();
     let vcr = Font::vcr();
-    let mut c = Canvas::new(1920, 1080);
     c.fill_gradient(0.0, 0.0, 1920.0, 1080.0, FIELD_TOP, FIELD_BOTTOM);
 
     // The mark, then the heading band with a slanted right end.
@@ -78,8 +88,32 @@ pub fn draw(view: &MenuView) -> Canvas {
         None,
     );
 
+    // The keys along the bottom, under a rule.
+    c.fill_rect(LEFT, 960.0, RIGHT - LEFT, 4.0, BEVEL_LIGHT);
+    let w = vcr.width(&view.keys, 32.0, 0.0);
+    c.text(
+        &vcr,
+        &view.keys,
+        32.0,
+        0.0,
+        RIGHT - w,
+        1012.0,
+        WHITE,
+        shadow(),
+    );
+}
+
+/// The list panel's height.
+fn list_height(view: &MenuView) -> f32 {
+    view.rows.len() as f32 * ROW_H + 2.0 * PAD
+}
+
+/// The list and the line under it that describes the focused setting.
+fn paint_list(c: &mut Canvas, view: &MenuView) {
+    let font = Font::archivo();
+
     // The list.
-    let list_h = view.rows.len() as f32 * ROW_H + 2.0 * PAD;
+    let list_h = list_height(view);
     c.bevel(
         LEFT,
         LIST_Y,
@@ -137,23 +171,37 @@ pub fn draw(view: &MenuView) -> Canvas {
         36.0,
         0.0,
         LEFT,
-        LIST_Y + list_h + 70.0,
+        LIST_Y + list_h + HELP_DROP,
         WHITE,
         shadow(),
     );
+}
 
-    // The keys along the bottom, under a rule.
-    c.fill_rect(LEFT, 960.0, RIGHT - LEFT, 4.0, BEVEL_LIGHT);
-    let w = vcr.width(&view.keys, 32.0, 0.0);
-    c.text(
-        &vcr,
-        &view.keys,
-        32.0,
-        0.0,
-        RIGHT - w,
-        1012.0,
-        WHITE,
-        shadow(),
-    );
+/// The background as a full-screen canvas, for [`finish`](super::finish).
+pub fn draw_background(view: &MenuView) -> Canvas {
+    let mut c = Canvas::new(SCREEN.0, SCREEN.1);
+    paint_background(&mut c, view);
+    c
+}
+
+/// The list and its line as an opaque patch with the CRT pass at `crt`, to go
+/// over the background.
+pub fn draw_list(view: &MenuView, crt: Crt) -> Overlay {
+    let help_bottom = LIST_Y + list_height(view) + HELP_DROP + HELP_DESCENT;
+    let area = Area::new(LEFT as i32, LIST_Y as i32, RIGHT as i32, help_bottom as i32).grown(REACH);
+    let screen = Area::new(0, 0, SCREEN.0 as i32, SCREEN.1 as i32);
+    patch::render(area, screen, (0, 0), crt, |c| {
+        paint_background(c, view);
+        paint_list(c, view);
+    })
+}
+
+/// The whole menu as one canvas: what the two layers must look like
+/// together.
+#[cfg(test)]
+pub(super) fn draw_whole(view: &MenuView) -> Canvas {
+    let mut c = Canvas::new(SCREEN.0, SCREEN.1);
+    paint_background(&mut c, view);
+    paint_list(&mut c, view);
     c
 }

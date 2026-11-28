@@ -229,7 +229,7 @@ fn timing() {
         );
     }
     for (name, overlay) in [
-        ("menu", finish(menu::draw(&menu_view), Crt::Off)),
+        ("menu", finish(menu::draw_whole(&menu_view), Crt::Off)),
         ("banner", banner::draw(&sample)),
         (
             "watermark",

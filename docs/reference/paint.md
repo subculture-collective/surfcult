@@ -4,7 +4,7 @@ The code is in `src/paint/`. It draws the TV's interface in the Cable Grid desig
 
 ## Canvas
 
-`Canvas::new(width, height)` is a transparent bitmap. Coordinates are pixels from the top left, and anything outside is clipped.
+`Canvas::new(width, height)` is a transparent bitmap. Coordinates are pixels from the top left, and anything outside is clipped. `Canvas::window(x, y, width, height)` is a bitmap of one part of a larger drawing: calls take the drawing's coordinates, and `shows` says whether a rectangle of it is on the bitmap.
 
 | Call | What it draws |
 | --- | --- |
@@ -60,6 +60,12 @@ Median times in a release build on an Intel i7-12700H at Heavy, before and after
 
 The pass has not been measured on the Pi 4B, which is several times slower. It runs only when the interface is redrawn, never per video frame. To measure: `cargo test --release --lib paint::crt::tests::timing -- --ignored --nocapture`.
 
+## Patches
+
+The pass costs most of a redraw, in proportion to the pixels it covers, so a screen that changes in one place redraws only that place, as an overlay of its own. `paint::patch::render(area, bounds, screen, level, draw)` returns the pixels the pass over the whole drawing would give `area`: the same glow at its edges and the same scanlines. `draw` draws the drawing into a window on it that reaches `patch::REACH` (24 px) past the area on every side, as far as the pass carries colour, starts a whole number of 4 px squares (the glow's) into the drawing and stays inside `bounds`. The window gets the pass and is cut to the area.
+
+An opaque patch can lie in a layer over the drawing it is part of. `patch::flatten(over, under)` lays a part that is not opaque onto what is under it, so the result is opaque too and shows exactly what the two did. `patch::crop` cuts a rectangle out of an overlay.
+
 ## The banner
 
 `paint::banner::draw(&banner)` returns the channel banner as an overlay across the bottom of a 1920x1080 screen, before the CRT pass, and `paint::banner::canvas(&banner)` returns it as a canvas for `finish`. The band is 176 px tall, 96 px in from each side and 86 px up from the bottom (`banner::LEFT`, `BOTTOM`, `HEIGHT`), with a 16 px transparent margin (`banner::MARGIN`) for the glow.
@@ -74,7 +80,21 @@ Text that does not fit is cut with an ellipsis (`Font::fit`).
 
 ## The guide
 
-`paint::guide::draw(&view)` draws a `GuideView` as a full-screen canvas. The run loop builds the view from the schedule (`run::guide`).
+The run loop builds a `GuideView` from the schedule (`run::guide`): the info panel's lines, the slot times, the date, every channel's row and which cell has the focus. The screen is drawn in parts, so a key redraws only what it changes ([run.md](run.md#the-guide) lists their layers):
+
+| Call | What it returns |
+| --- | --- |
+| `draw_body()` | a full-screen canvas of what never changes: the fields and the header's and date row's empty cells |
+| `draw_header(&view, level)` | a patch with the slot times and the date |
+| `draw_info(&view.info, level)` | an opaque patch with the info panel's lines |
+| `draw_rows(&view.rows)` | a canvas of every row, none of them in focus |
+| `focus_row(&view, first_row)` | which row shows the focus when the rows show from `first_row` of their bitmap: the focused row or its copy among the repeated first rows |
+| `draw_focus(&view, row, level)` | a patch of the rows' bitmap round the focused cell in that row |
+| `place_focus(&patch, &backdrop, first_row)` | the part of that patch among the rows on screen, flattened onto the backdrop |
+| `backdrop(&body)`, `under_rows(&mut backdrop, &header)` | what is on screen under the rows: that part of the body and the header, after the pass |
+| `draw_clock(text)` | a small canvas with the clock cell |
+
+The patches have had the pass; the canvases get it from `finish`.
 
 | Part | Where | Contents |
 | --- | --- | --- |
@@ -82,13 +102,13 @@ Text that does not fit is cut with an ellipsis (`Font::fit`).
 | Video | the top-right quarter | left transparent for the picture |
 | Header | y 556, 52 px tall | the clock's cell, then three half-hour slots in yellow |
 | Date row | y 614, 40 px tall | the date across the slots |
-| Rows | from y 660, four rows 86 px tall, drawn separately by `draw_rows` | a channel cell (two-digit number and name in yellow) and program cells: series blue, films maroon, the focused one in the focus colour with a 6 px yellow outline. A program that runs past an edge gets a white arrow there |
+| Rows | from y 660, four rows 86 px tall | a channel cell (two-digit number and name in yellow) and program cells: series blue, films maroon, the focused one in the focus colour with a 6 px yellow outline. A program that runs past an edge gets a white arrow there |
 
-The grid runs from 96 px to 1824 px across, inside the area a TV may cut off. Titles that do not fit are cut with an ellipsis, and a sliver of a cell gets no title. `paint::guide::draw_rows(rows)` draws every row in one bitmap at the grid's place, 92 px apart (`guide::PITCH`, a multiple of 4), so the guide can show four of them (`guide::VISIBLE`, 368 px) and scroll through the rest. `paint::guide::draw_clock(text)` draws the clock cell, in VCR OSD Mono, as its own small canvas at the head of the grid.
+The grid runs from 96 px to 1824 px across, inside the area a TV may cut off. Titles that do not fit are cut with an ellipsis, and a sliver of a cell gets no title. `draw_rows` puts every row in one bitmap at the grid's place, 92 px apart (`guide::PITCH`, a multiple of 4), so the guide can show four of them (`guide::VISIBLE`, 368 px) and scroll through the rest. The clock cell is set in VCR OSD Mono.
 
 ## The menu
 
-`paint::menu::draw(&view)` draws a `MenuView` as a full-screen, opaque canvas: the violet field; the mark in yellow beside an ochre heading band with a slanted end (the title at 48 px); a bevelled list panel with a 76 px row per setting, its name on the left and its value on the right at 44 px, the focused row in the focus colour and yellow; a line under the list describing the focused setting; and the keys in VCR OSD Mono under a rule at the bottom.
+The menu, a `MenuView`, is drawn in two parts. `paint::menu::draw_background(&view)` is a full-screen, opaque canvas of what no setting changes, and `paint::menu::draw_list(&view, level)` is an opaque patch over it with the list and the line under it. Together they show: the violet field; the mark in yellow beside an ochre heading band with a slanted end (the title at 48 px); a bevelled list panel with a 76 px row per setting, its name on the left and its value on the right at 44 px, the focused row in the focus colour and yellow; a line under the list describing the focused setting; and the keys in VCR OSD Mono under a rule at the bottom.
 
 ## The music picture
 
@@ -119,3 +139,5 @@ Both are white with a black shadow at 50% alpha, 3 px right and down. The bug's 
 `src/paint/crt/tests.rs` checks the pass's pinned output, that cutting a bitmap into bands changes nothing, and that `finish` matches `to_overlay` followed by `crt::apply`. `src/paint/font/tests.rs` checks where `Font::fit` cuts long lines against the slower way it replaced.
 
 `src/paint/tests.rs` checks the fonts, text placement and shadows, bevels, gradients, the overlay's byte order, and the pass: Off, transparency, the scanline rows and their phase, Heavy against Light, glow reach, the colour fringe and premultiplied output; the mark's bounds, the watermark's size, position and clear margin, fading, the banner's place and a long title cut with an ellipsis. With `SURFCULT_PAINT_PREVIEW=<dir>`, `cargo test --lib paint::tests::preview` also writes a sample drawing as `paint-flat.png`, `paint-heavy.png` and `paint-light.png` to look at, and `paint::tests::preview_watermark` writes both watermark forms over a sample picture with the pass at Heavy and Off, `paint::tests::preview_banner` writes the banner, `paint::tests::preview_guide` writes the guide over a picture in the video's quarter, `paint::tests::preview_menu` writes the menu, and `paint::tests::preview_now_playing` writes the cover card with a sample cover at Heavy, the card without a cover and with a title cut short, and the now-playing line. The tests also check the card's size, opacity, the cover's place and shape, the mark without one, the band, the clear area under it and the line's place.
+
+The guide's and the menu's layers are put together as MPV would and compared with each screen drawn in one piece and passed whole, to within 2 levels: one scrolled guide and the menu at Heavy in every run. `cargo test --release --lib paint:: -- --ignored the_guide` also compares every cell in focus at every level and whole loops of the scroll; run it after changing the guide's drawing or the pass. `src/paint/patch.rs` checks a patch against the same rectangle of the whole, and flattening.

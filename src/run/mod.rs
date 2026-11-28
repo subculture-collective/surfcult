@@ -129,14 +129,31 @@ const KEPT_COVERS: usize = 16;
 const PREFETCH_SONGS: usize = 3;
 /// The overlay layer the SCTV watermark is drawn in.
 pub const WATERMARK_LAYER: u8 = 8;
-/// The overlay layer the program guide is drawn in.
+/// The overlay layer of the program guide's body, which never changes.
 pub const GUIDE_LAYER: u8 = 1;
-/// The overlay layer of the guide's clock cell, drawn over the guide.
-pub const GUIDE_CLOCK_LAYER: u8 = 2;
+/// The overlay layer of the guide's slot times and date, over the body.
+pub const GUIDE_HEADER_LAYER: u8 = 2;
+/// The overlay layer of the guide's clock cell, over the header.
+pub const GUIDE_CLOCK_LAYER: u8 = 3;
 /// The overlay layer of the guide's channel rows, which scroll.
-pub const GUIDE_ROWS_LAYER: u8 = 3;
-/// The overlay layer the Picture menu is drawn in.
-pub const MENU_LAYER: u8 = 4;
+pub const GUIDE_ROWS_LAYER: u8 = 4;
+/// The overlay layer of the guide's focused cell, over the rows.
+pub const GUIDE_FOCUS_LAYER: u8 = 5;
+/// The overlay layer of the guide's info panel, over the body.
+pub const GUIDE_INFO_LAYER: u8 = 6;
+/// Every layer the guide draws in.
+const GUIDE_LAYERS: [u8; 6] = [
+    GUIDE_LAYER,
+    GUIDE_HEADER_LAYER,
+    GUIDE_CLOCK_LAYER,
+    GUIDE_ROWS_LAYER,
+    GUIDE_FOCUS_LAYER,
+    GUIDE_INFO_LAYER,
+];
+/// The overlay layer of the Picture menu's background.
+pub const MENU_LAYER: u8 = 9;
+/// The overlay layer of the Picture menu's list, over the background.
+pub const MENU_LIST_LAYER: u8 = 10;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -195,6 +212,11 @@ pub struct Tv<P, I> {
     guide: Option<Guide>,
     /// The Picture menu, while it is open.
     menu: Option<Menu>,
+    /// The guide's body and the menu's background with the CRT pass, kept
+    /// for each level they were shown at: neither ever changes, and the pass
+    /// over a whole screen is slow.
+    guide_bodies: Screens,
+    menu_backgrounds: Screens,
     watermark: Watermark,
     /// What the watermark layer shows now: the form and opacity.
     watermark_shown: Option<(Form, f32)>,
@@ -282,6 +304,8 @@ impl<P: Player, I: Input> Tv<P, I> {
             entry: None,
             guide: None,
             menu: None,
+            guide_bodies: Screens::default(),
+            menu_backgrounds: Screens::default(),
             watermark: Watermark::default(),
             watermark_shown: None,
             watermark_bitmaps: HashMap::new(),
@@ -480,6 +504,9 @@ impl<P: Player, I: Input> Tv<P, I> {
                         changes.vanished.len()
                     );
                 }
+                if report.written {
+                    self.forget_guide_listings();
+                }
                 // While the clock slate is up, the start asks for one.
                 if report.written && !self.waiting_for_clock {
                     self.request_upkeep(now_ms, store);
@@ -551,6 +578,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             }
         }
         self.config.channels = config.channels;
+        self.forget_guide_listings();
         let channels = self.config.channels.clone();
         self.send_upkeep(Job::Reconfigure { channels, changed }, store);
         self.request_upkeep(now_ms, store);
@@ -784,6 +812,9 @@ impl<P: Player, I: Input> Tv<P, I> {
     fn apply_crt(&mut self, crt: Crt) {
         self.settings.crt = crt;
         self.watermark_bitmaps.clear();
+        if let Some(guide) = self.guide.as_mut() {
+            guide.redraw();
+        }
     }
 
     /// The viewer chose `crt`, in the menu or the web admin: use it, store
@@ -836,22 +867,37 @@ impl<P: Player, I: Input> Tv<P, I> {
 
     /// Closes the menu, if it is open.
     fn close_menu(&mut self) {
-        if self.menu.take().is_some()
-            && let Err(e) = self.tuner.player_mut().clear_overlay(MENU_LAYER)
-        {
-            eprintln!("surfcult: cannot clear the menu: {e}");
+        if self.menu.take().is_none() {
+            return;
+        }
+        for layer in [MENU_LIST_LAYER, MENU_LAYER] {
+            if let Err(e) = self.tuner.player_mut().clear_overlay(layer) {
+                eprintln!("surfcult: cannot clear the menu: {e}");
+            }
         }
     }
 
-    /// Draws the menu when it is open and has changed.
+    /// Draws the menu when it is open and has changed: the list, and the
+    /// background when the menu opens or the CRT level changes.
     fn draw_menu(&mut self) {
         let crt = self.settings.crt;
         let Some(menu) = self.menu.as_mut().filter(|m| m.stale) else {
             return;
         };
-        let bitmap = paint::finish(paint::menu::draw(&menu.view(crt)), crt);
+        let view = menu.view(crt);
+        let player = self.tuner.player_mut();
+        if menu.background != Some(crt) {
+            let background = self
+                .menu_backgrounds
+                .at(crt, || paint::menu::draw_background(&view));
+            match player.show_overlay(MENU_LAYER, background) {
+                Ok(()) => menu.background = Some(crt),
+                Err(e) => eprintln!("surfcult: cannot show the menu: {e}"),
+            }
+        }
         menu.stale = false;
-        if let Err(e) = self.tuner.player_mut().show_overlay(MENU_LAYER, &bitmap) {
+        let list = paint::menu::draw_list(&view, crt);
+        if let Err(e) = player.show_overlay(MENU_LIST_LAYER, &list) {
             eprintln!("surfcult: cannot show the menu: {e}");
         }
     }
@@ -870,18 +916,14 @@ impl<P: Player, I: Input> Tv<P, I> {
         }
         match key {
             Key::Next | Key::Previous => {
-                if let Some(guide) = self.guide.as_mut()
-                    && guide.step(key == Key::Next, count)
-                {
-                    guide.drawn_for = None;
+                if let Some(guide) = self.guide.as_mut() {
+                    guide.step(key == Key::Next, count);
                 }
                 true
             }
             Key::Left | Key::Right => {
-                if let Some(guide) = self.guide.as_mut()
-                    && guide.shift(key == Key::Right)
-                {
-                    guide.drawn_for = None;
+                if let Some(guide) = self.guide.as_mut() {
+                    guide.shift(key == Key::Right);
                 }
                 true
             }
@@ -908,6 +950,14 @@ impl<P: Player, I: Input> Tv<P, I> {
                 false
             }
             _ => false,
+        }
+    }
+
+    /// Has an open guide read the listings again the next time its focus or
+    /// its grid moves: the schedule, the channels or the library changed.
+    fn forget_guide_listings(&mut self) {
+        if let Some(guide) = self.guide.as_mut() {
+            guide.forget();
         }
     }
 
@@ -941,7 +991,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             return;
         }
         let player = self.tuner.player_mut();
-        for layer in [GUIDE_LAYER, GUIDE_CLOCK_LAYER, GUIDE_ROWS_LAYER] {
+        for layer in GUIDE_LAYERS {
             if let Err(e) = player.clear_overlay(layer) {
                 eprintln!("surfcult: cannot clear the guide: {e}");
             }
@@ -951,44 +1001,23 @@ impl<P: Player, I: Input> Tv<P, I> {
         }
     }
 
-    /// Draws the guide when it is open: the body and the rows when the
-    /// focus moved or a new half hour began, the clock when its second
-    /// changed, and the rows' place in their bitmap when they scroll.
+    /// Draws what of the open guide changed: the focused cell and the info
+    /// panel when the focus moved, also the rows and the header when the
+    /// grid moved to another half hour, the clock when its second changed,
+    /// and the rows' and the focused cell's place when the rows scroll.
     fn draw_guide(&mut self, now_ms: i64, store: &Store) {
         let Some(mut guide) = self.guide.take() else {
             return;
         };
         let timezone = self.config.timezone;
         let crt = self.settings.crt;
-        let from = guide.from(now_ms);
-        if guide.drawn_for != Some(from) {
-            let channels: Vec<&Channel> = self
-                .numbers
-                .iter()
-                .filter_map(|n| self.config.channels.iter().find(|c| c.number == *n))
-                .collect();
-            let view = guide.view(&channels, store, now_ms, timezone);
-            let body = paint::finish(paint::guide::draw(&view), crt);
-            let rows = paint::finish(paint::guide::draw_rows(&view.rows), crt);
-            let top = guide.top_row(now_ms, self.numbers.len());
+        let top = guide.top_row(now_ms, self.numbers.len());
+        if guide.drawn_for != Some((guide.from(now_ms), guide.focus())) {
+            self.draw_guide_layers(&mut guide, top, now_ms, store);
+        } else if guide.shown_row.is_some_and(|shown| shown != top) {
             let player = self.tuner.player_mut();
-            if let Err(e) = player.show_overlay(GUIDE_LAYER, &body) {
-                eprintln!("surfcult: cannot show the guide: {e}");
-            }
-            let visible = paint::guide::VISIBLE.min(rows.height.saturating_sub(top));
-            match player.show_overlay_rows(GUIDE_ROWS_LAYER, &rows, top, visible) {
-                Ok(()) => guide.shown_row = Some(top),
-                Err(e) => eprintln!("surfcult: cannot show the guide's rows: {e}"),
-            }
-            guide.drawn_for = Some(from);
-        } else {
-            let top = guide.top_row(now_ms, self.numbers.len());
-            if guide.shown_row.is_some_and(|shown| shown != top) {
-                let player = self.tuner.player_mut();
-                match player.scroll_overlay(GUIDE_ROWS_LAYER, top, paint::guide::VISIBLE) {
-                    Ok(()) => guide.shown_row = Some(top),
-                    Err(e) => eprintln!("surfcult: cannot scroll the guide: {e}"),
-                }
+            if scroll_guide_rows(player, &mut guide, top) {
+                show_guide_focus(player, &mut guide, top, crt);
             }
         }
         let clock = clock_with_seconds(now_ms, timezone);
@@ -1004,6 +1033,60 @@ impl<P: Player, I: Input> Tv<P, I> {
             guide.clock_drawn = Some(clock);
         }
         self.guide = Some(guide);
+    }
+
+    /// Draws the guide's layers other than the clock after the focus or the
+    /// window changed, with the rows shown from their row `top`. The body is
+    /// shown once, the header and the rows when they may differ.
+    fn draw_guide_layers(&mut self, guide: &mut Guide, top: u32, now_ms: i64, store: &Store) {
+        let crt = self.settings.crt;
+        let from = guide.from(now_ms);
+        let focus = guide.focus();
+        let channels: Vec<&Channel> = self
+            .numbers
+            .iter()
+            .filter_map(|n| self.config.channels.iter().find(|c| c.number == *n))
+            .collect();
+        let (view, changed) = guide.view(&channels, store, now_ms, self.config.timezone);
+        let view = view.clone();
+        let player = self.tuner.player_mut();
+        let opened = guide.backdrop.is_none();
+        if opened {
+            let body = self.guide_bodies.at(crt, paint::guide::draw_body);
+            match player.show_overlay(GUIDE_LAYER, body) {
+                Ok(()) => guide.backdrop = Some(paint::guide::backdrop(body)),
+                Err(e) => eprintln!("surfcult: cannot show the guide: {e}"),
+            }
+        }
+        if opened || changed.header {
+            let header = paint::guide::draw_header(&view, crt);
+            if let Err(e) = player.show_overlay(GUIDE_HEADER_LAYER, &header) {
+                eprintln!("surfcult: cannot show the guide's header: {e}");
+            }
+            if let Some(backdrop) = guide.backdrop.as_mut() {
+                paint::guide::under_rows(backdrop, &header);
+            }
+        }
+        if changed.rows || guide.shown_row.is_none() {
+            let rows = paint::finish(paint::guide::draw_rows(&view.rows), crt);
+            let visible = paint::guide::VISIBLE.min(rows.height.saturating_sub(top));
+            match player.show_overlay_rows(GUIDE_ROWS_LAYER, &rows, top, visible) {
+                Ok(()) => guide.shown_row = Some(top),
+                Err(e) => {
+                    guide.shown_row = None;
+                    eprintln!("surfcult: cannot show the guide's rows: {e}");
+                }
+            }
+        } else if guide.shown_row != Some(top) {
+            scroll_guide_rows(player, guide, top);
+        }
+        guide.focus_cells.clear();
+        show_guide_focus(player, guide, top, crt);
+        let info = paint::guide::draw_info(&view.info, crt);
+        if let Err(e) = player.show_overlay(GUIDE_INFO_LAYER, &info) {
+            eprintln!("surfcult: cannot show the guide's info panel: {e}");
+        }
+        guide.drawn_for = Some((from, focus));
     }
 
     /// Shows the watermark in the form and at the opacity due at `now_ms`,
@@ -1247,6 +1330,7 @@ impl<P: Player, I: Input> Tv<P, I> {
                     }
                     if !changed.is_empty() {
                         self.driver.invalidate();
+                        self.forget_guide_listings();
                     }
                 }
                 Reply::Synced(result) => self.sync_done(now_ms, store, result),
@@ -1285,6 +1369,71 @@ impl<P: Player, I: Input> Tv<P, I> {
             eprintln!("surfcult: clip skipped: {issue}");
         }
         self.clip_issues = now;
+    }
+}
+
+/// Shows the guide's rows, already sent, from their row `top`. Only a guide
+/// with more rows than fit on screen is ever scrolled. Returns whether the
+/// player did it.
+fn scroll_guide_rows(player: &mut impl Player, guide: &mut Guide, top: u32) -> bool {
+    match player.scroll_overlay(GUIDE_ROWS_LAYER, top, paint::guide::VISIBLE) {
+        Ok(()) => {
+            guide.shown_row = Some(top);
+            true
+        }
+        Err(e) => {
+            eprintln!("surfcult: cannot scroll the guide: {e}");
+            false
+        }
+    }
+}
+
+/// Puts the guide's focused cell over the rows shown from their row `top`,
+/// or takes it away when it is not among them. The cell is drawn the first
+/// time its row, or that row's copy, comes on screen.
+fn show_guide_focus(player: &mut impl Player, guide: &mut Guide, top: u32, crt: Crt) {
+    let row = guide
+        .shown_view()
+        .and_then(|view| paint::guide::focus_row(view, top));
+    if let Some(row) = row
+        && !guide.focus_cells.iter().any(|(drawn, _)| *drawn == row)
+        && let Some(cell) = guide
+            .shown_view()
+            .and_then(|view| paint::guide::draw_focus(view, row, crt))
+    {
+        guide.focus_cells.push((row, cell));
+    }
+    let part = guide
+        .focus_cells
+        .iter()
+        .find(|(drawn, _)| Some(*drawn) == row)
+        .zip(guide.backdrop.as_ref())
+        .and_then(|((_, cell), backdrop)| paint::guide::place_focus(cell, backdrop, top));
+    let result = match &part {
+        Some(part) => player.show_overlay(GUIDE_FOCUS_LAYER, part),
+        None if guide.focus_shown => player.clear_overlay(GUIDE_FOCUS_LAYER),
+        None => return,
+    };
+    match result {
+        Ok(()) => guide.focus_shown = part.is_some(),
+        Err(e) => eprintln!("surfcult: cannot show the guide's focus: {e}"),
+    }
+}
+
+/// Full-screen drawings that never change, with the CRT pass at each level
+/// they have been asked for at.
+#[derive(Default)]
+struct Screens(Vec<(Crt, Overlay)>);
+
+impl Screens {
+    /// The drawing at `crt`: the one kept, or `draw`'s with the pass.
+    fn at(&mut self, crt: Crt, draw: impl FnOnce() -> paint::Canvas) -> &Overlay {
+        let kept = self.0.iter().position(|(level, _)| *level == crt);
+        let index = kept.unwrap_or_else(|| {
+            self.0.push((crt, paint::finish(draw(), crt)));
+            self.0.len() - 1
+        });
+        &self.0[index].1
     }
 }
 

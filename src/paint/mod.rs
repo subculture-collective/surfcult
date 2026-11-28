@@ -10,6 +10,9 @@
 //! [`crt`] is the CRT pass, which [`finish`] runs on the way at the viewer's
 //! chosen [`Crt`] level. It only ever touches the interface, never the video.
 //!
+//! [`patch`] draws one part of a screen with the CRT pass as it falls on the
+//! whole, so a small change does not redraw it all.
+//!
 //! [`banner`] draws the channel banner and [`guide`] the program guide.
 //! [`now_playing`] draws a music channel's picture: the cover card, or the
 //! line over the visualizer. [`mark`] is the surfcult mark as a path, and [`watermark`] draws the
@@ -27,6 +30,7 @@ pub mod mark;
 pub mod menu;
 pub mod now_playing;
 pub mod palette;
+pub mod patch;
 pub mod watermark;
 
 pub use canvas::{Canvas, Image, Rgba, Shadow};
