@@ -9,7 +9,6 @@
 use tiny_skia::Transform;
 
 use super::{Canvas, Font, Rgba, mark};
-use crate::player::Overlay;
 
 /// The two forms of the bug.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,8 +65,9 @@ fn layout(form: Form) -> Layout {
     }
 }
 
-/// The bug at full opacity, as an overlay at its place on the screen.
-pub fn draw(form: Form) -> Overlay {
+/// The bug at full opacity, as a canvas at its place on the screen, for
+/// [`finish`](super::finish).
+pub fn draw(form: Form) -> Canvas {
     let font = Font::archivo();
     let l = layout(form);
     let scale = l.mark_height / mark::HEIGHT;
@@ -125,5 +125,5 @@ pub fn draw(form: Form) -> Overlay {
     // TOP from the screen's edges.
     let x = SCREEN.0 as i32 - RIGHT as i32 - (width + SHADOW_OFFSET).ceil() as i32 - MARGIN as i32;
     let y = TOP as i32 - MARGIN as i32;
-    canvas.to_overlay(x, y)
+    canvas.at(x, y)
 }

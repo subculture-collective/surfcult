@@ -8,7 +8,6 @@ use tiny_skia::{PathBuilder, Transform};
 
 use super::palette::*;
 use super::{Canvas, Font, Shadow, mark};
-use crate::player::Overlay;
 
 /// What the menu shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,8 +40,8 @@ fn shadow() -> Option<Shadow> {
     })
 }
 
-/// The menu as a full-screen overlay, before the CRT pass.
-pub fn draw(view: &MenuView) -> Overlay {
+/// The menu as a full-screen canvas, for [`finish`](super::finish).
+pub fn draw(view: &MenuView) -> Canvas {
     let font = Font::archivo();
     let vcr = Font::vcr();
     let mut c = Canvas::new(1920, 1080);
@@ -156,5 +155,5 @@ pub fn draw(view: &MenuView) -> Overlay {
         WHITE,
         shadow(),
     );
-    c.to_overlay(0, 0)
+    c
 }

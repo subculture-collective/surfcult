@@ -4,12 +4,11 @@
 //! [`Canvas`] is a bitmap the interface is drawn into: flat and gradient
 //! rectangles, bevelled cells, filled paths and text in the two fonts the
 //! design uses ([`Font::archivo`] and [`Font::vcr`]), with the hard text
-//! shadow. [`Canvas::to_overlay`] hands the result to the player as an
+//! shadow. [`finish`] hands the result to the player as an
 //! [`Overlay`](crate::player::Overlay).
 //!
-//! [`crt`] is the CRT pass, which the caller runs on that overlay at the
-//! viewer's chosen [`Crt`] level before showing it. It only ever touches the
-//! interface, never the video.
+//! [`crt`] is the CRT pass, which [`finish`] runs on the way at the viewer's
+//! chosen [`Crt`] level. It only ever touches the interface, never the video.
 //!
 //! [`banner`] draws the channel banner and [`guide`] the program guide.
 //! [`now_playing`] draws a music channel's picture: the cover card, or the
@@ -35,6 +34,24 @@ pub use crt::Crt;
 pub use font::Font;
 
 use crate::player::Overlay;
+
+/// The canvas as an overlay at its place on the screen
+/// ([`Canvas::at`]), with the CRT pass run at `crt`. The pixels are the same
+/// as [`Canvas::to_overlay`] followed by [`crt::apply`], made without a copy
+/// of the canvas.
+pub fn finish(canvas: Canvas, crt: Crt) -> Overlay {
+    let (x, y) = canvas.origin();
+    let (width, height) = (canvas.width(), canvas.height());
+    let mut bgra = canvas.into_rgba();
+    crt::apply_to_rgba(&mut bgra, width as usize, y, crt);
+    Overlay {
+        x,
+        y,
+        width,
+        height,
+        bgra,
+    }
+}
 
 /// Scales every pixel of `overlay` by `opacity`, from 0 (transparent) to 1
 /// (as drawn). The pixels are premultiplied, so colour and alpha scale

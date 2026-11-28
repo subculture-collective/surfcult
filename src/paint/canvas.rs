@@ -78,13 +78,51 @@ pub struct Shadow {
 /// outside the bitmap is clipped.
 pub struct Canvas {
     pixmap: Pixmap,
+    /// Where its top left goes on the screen.
+    origin: (i32, i32),
 }
 
 impl Canvas {
     /// A transparent canvas. A zero side is made 1 pixel.
     pub fn new(width: u32, height: u32) -> Self {
         let pixmap = Pixmap::new(width.max(1), height.max(1)).expect("a canvas of at least 1x1");
-        Self { pixmap }
+        Self {
+            pixmap,
+            origin: (0, 0),
+        }
+    }
+
+    /// The canvas with its top left at `x`, `y` on the screen, where
+    /// [`finish`](super::finish) puts its overlay. A new canvas is at 0, 0.
+    pub fn at(mut self, x: i32, y: i32) -> Self {
+        self.origin = (x, y);
+        self
+    }
+
+    /// Where its top left goes on the screen.
+    pub fn origin(&self) -> (i32, i32) {
+        self.origin
+    }
+
+    /// The canvas's own pixels, premultiplied red, green, blue and alpha,
+    /// without a copy.
+    pub(super) fn into_rgba(self) -> Vec<u8> {
+        self.pixmap.take()
+    }
+
+    /// Makes the pixels of a rectangle transparent again. What lies outside
+    /// the canvas is ignored.
+    pub(super) fn clear_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        let (width, height) = (self.width(), self.height());
+        let (left, right) = (x.min(width), x.saturating_add(w).min(width));
+        let (left, right) = (left as usize * 4, right as usize * 4);
+        let rows = self.pixmap.data_mut().chunks_exact_mut(width as usize * 4);
+        for row in rows
+            .take(y.saturating_add(h).min(height) as usize)
+            .skip(y as usize)
+        {
+            row[left..right].fill(0);
+        }
     }
 
     pub fn width(&self) -> u32 {
@@ -213,8 +251,10 @@ impl Canvas {
             .map(|p| [p.red(), p.green(), p.blue(), p.alpha()])
     }
 
-    /// The canvas as an overlay with its top left at `x`, `y` on the screen:
-    /// the same premultiplied pixels, reordered to blue, green, red, alpha.
+    /// A copy of the canvas as an overlay with its top left at `x`, `y` on
+    /// the screen: the same premultiplied pixels, reordered to blue, green,
+    /// red, alpha, with no CRT pass. To show a canvas on the TV, use
+    /// [`finish`](super::finish), which runs the pass and copies nothing.
     pub fn to_overlay(&self, x: i32, y: i32) -> Overlay {
         let mut bgra = self.pixmap.data().to_vec();
         for px in bgra.as_chunks_mut::<4>().0 {

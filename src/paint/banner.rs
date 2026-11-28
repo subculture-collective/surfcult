@@ -8,7 +8,7 @@
 //! that does not fit is cut with an ellipsis.
 
 use super::palette::*;
-use super::{Canvas, Font, Shadow};
+use super::{Canvas, Crt, Font, Shadow};
 use crate::overlay::Banner;
 use crate::player::Overlay;
 use tiny_skia::PathBuilder;
@@ -42,6 +42,12 @@ fn shadow() -> Option<Shadow> {
 /// The banner as an overlay at its place on the screen, before the CRT
 /// pass.
 pub fn draw(banner: &Banner) -> Overlay {
+    super::finish(canvas(banner), Crt::Off)
+}
+
+/// The banner as a canvas at its place on the screen, for
+/// [`finish`](super::finish).
+pub fn canvas(banner: &Banner) -> Canvas {
     let archivo = Font::archivo();
     let vcr = Font::vcr();
     let width = (SCREEN.0 - 2 * LEFT) as f32;
@@ -189,5 +195,5 @@ pub fn draw(banner: &Banner) -> Overlay {
 
     let x = LEFT as i32 - MARGIN as i32;
     let y = (SCREEN.1 - BOTTOM - HEIGHT) as i32 - MARGIN as i32;
-    c.to_overlay(x, y)
+    c.at(x, y)
 }

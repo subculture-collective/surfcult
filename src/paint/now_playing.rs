@@ -13,7 +13,6 @@ use tiny_skia::{PathBuilder, Transform};
 
 use super::palette::*;
 use super::{Canvas, Font, Image, Rgba, Shadow, mark};
-use crate::player::Overlay;
 
 /// What the card and the line say about the song on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,8 +52,9 @@ fn shadow() -> Option<Shadow> {
     })
 }
 
-/// The cover card for `song` as a full-screen overlay, before the CRT pass.
-pub fn card(song: &NowPlaying, cover: Option<&Image>) -> Overlay {
+/// The cover card for `song` as a full-screen canvas, for
+/// [`finish`](super::finish).
+pub fn card(song: &NowPlaying, cover: Option<&Image>) -> Canvas {
     let archivo = Font::archivo();
     let (w, h) = (SCREEN.0 as f32, SCREEN.1 as f32);
     let mut c = Canvas::new(SCREEN.0, SCREEN.1);
@@ -149,13 +149,13 @@ pub fn card(song: &NowPlaying, cover: Option<&Image>) -> Overlay {
             shadow(),
         );
     }
-    c.to_overlay(0, 0)
+    c
 }
 
-/// The now-playing line for `song` across the top of the screen, as an
-/// overlay at its place, before the CRT pass: an ochre band with the
-/// artists and title, and the album after them.
-pub fn line(song: &NowPlaying) -> Overlay {
+/// The now-playing line for `song` across the top of the screen, as a
+/// canvas at its place, for [`finish`](super::finish): an ochre band with
+/// the artists and title, and the album after them.
+pub fn line(song: &NowPlaying) -> Canvas {
     let archivo = Font::archivo();
     let width = SCREEN.0 - 2 * LINE_LEFT;
     let extra = SHADOW_OFFSET.ceil() as u32;
@@ -190,7 +190,7 @@ pub fn line(song: &NowPlaying) -> Overlay {
         OCHRE_INK,
         None,
     );
-    c.to_overlay(
+    c.at(
         LINE_LEFT as i32 - MARGIN as i32,
         LINE_TOP as i32 - MARGIN as i32,
     )

@@ -842,8 +842,7 @@ impl<P: Player, I: Input> Tv<P, I> {
         let Some(menu) = self.menu.as_mut().filter(|m| m.stale) else {
             return;
         };
-        let mut bitmap = paint::menu::draw(&menu.view(crt));
-        paint::crt::apply(&mut bitmap, crt);
+        let bitmap = paint::finish(paint::menu::draw(&menu.view(crt)), crt);
         menu.stale = false;
         if let Err(e) = self.tuner.player_mut().show_overlay(MENU_LAYER, &bitmap) {
             eprintln!("surfcult: cannot show the menu: {e}");
@@ -962,10 +961,8 @@ impl<P: Player, I: Input> Tv<P, I> {
                 .filter_map(|n| self.config.channels.iter().find(|c| c.number == *n))
                 .collect();
             let view = guide.view(&channels, store, now_ms, timezone);
-            let mut body = paint::guide::draw(&view);
-            paint::crt::apply(&mut body, crt);
-            let mut rows = paint::guide::draw_rows(&view.rows);
-            paint::crt::apply(&mut rows, crt);
+            let body = paint::finish(paint::guide::draw(&view), crt);
+            let rows = paint::finish(paint::guide::draw_rows(&view.rows), crt);
             let top = guide.top_row(now_ms, self.numbers.len());
             let player = self.tuner.player_mut();
             if let Err(e) = player.show_overlay(GUIDE_LAYER, &body) {
@@ -989,8 +986,7 @@ impl<P: Player, I: Input> Tv<P, I> {
         }
         let clock = clock_with_seconds(now_ms, timezone);
         if guide.clock_drawn.as_deref() != Some(clock.as_str()) {
-            let mut cell = paint::guide::draw_clock(&clock);
-            paint::crt::apply(&mut cell, crt);
+            let cell = paint::finish(paint::guide::draw_clock(&clock), crt);
             if let Err(e) = self
                 .tuner
                 .player_mut()
@@ -1020,11 +1016,10 @@ impl<P: Player, I: Input> Tv<P, I> {
         let result = match want {
             Some((form, opacity)) => {
                 let crt = self.settings.crt;
-                let base = self.watermark_bitmaps.entry(form).or_insert_with(|| {
-                    let mut bitmap = paint::watermark::draw(form);
-                    paint::crt::apply(&mut bitmap, crt);
-                    bitmap
-                });
+                let base = self
+                    .watermark_bitmaps
+                    .entry(form)
+                    .or_insert_with(|| paint::finish(paint::watermark::draw(form), crt));
                 let mut bitmap = base.clone();
                 paint::fade(&mut bitmap, opacity * paint::watermark::OPACITY);
                 self.tuner
@@ -1096,7 +1091,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             title: item.title,
             album: item.album,
         };
-        let (mut overlay, cover, waiting) = match picture {
+        let (canvas, cover, waiting) = match picture {
             Picture::Cover => {
                 let id = item.album_id.unwrap_or(item.id);
                 if new_song {
@@ -1109,7 +1104,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             }
             Picture::Visualizer => (paint::now_playing::line(&song), None, false),
         };
-        paint::crt::apply(&mut overlay, self.settings.crt);
+        let overlay = paint::finish(canvas, self.settings.crt);
         if let Err(e) = self
             .tuner
             .player_mut()
