@@ -113,7 +113,6 @@ fn pool_for(
     source: &Source,
     media: &impl MediaSource,
 ) -> Result<Option<Vec<MediaItem>>, SourceError> {
-    let all = ItemQuery { plays, label: None };
     let labelled = |label| ItemQuery {
         plays,
         label: Some(label),
@@ -127,7 +126,8 @@ fn pool_for(
             else {
                 return Ok(None);
             };
-            return Ok(Some(expand(&collection.members, media.query_items(&all)?)));
+            let items = media.member_items(plays, &collection.members)?;
+            return Ok(Some(expand(&collection.members, items)));
         }
         Source::JellyfinLibrary(name) => matching(media, labelled(Label::Library(name)))?,
         Source::JellyfinTag(name) => matching(media, labelled(Label::Tag(name)))?,

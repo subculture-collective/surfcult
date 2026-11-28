@@ -940,28 +940,76 @@ fn a_new_id_for_the_same_path_keeps_the_item_and_its_events() {
     };
     let mut store = Store::open_in_memory().unwrap();
     store
-        .replace_library(&[entry("a", "/tv/a.mkv"), entry("b", "/tv/b.mkv")], &[], 1)
+        .replace_library(
+            &[
+                entry("a", "/tv/a.mkv"),
+                entry("b", "/tv/b.mkv"),
+                entry("c", "/tv/c.mkv"),
+                entry("d", "/tv/d.mkv"),
+            ],
+            &[],
+            1,
+        )
         .unwrap();
     store
-        .write_events(1, &[event(0, 10, "a", EventKind::Program)])
+        .write_events(
+            1,
+            &[
+                event(0, 10, "a", EventKind::Program),
+                event(10, 20, "c", EventKind::Program),
+                event(20, 30, "d", EventKind::Program),
+                event(30, 40, "a", EventKind::Program),
+            ],
+        )
         .unwrap();
     store
         .write_events(2, &[event(5, 15, "a", EventKind::Program)])
         .unwrap();
+    let played = |store: &Store, channel| -> Vec<MediaId> {
+        let events = store.events_between(channel, 0, 100).unwrap();
+        events.into_iter().map(|event| event.media_id).collect()
+    };
 
-    // Jellyfin gave the file a new id; `b` is gone.
+    // Jellyfin gave two files new ids; `b` is gone and `d` is as it was.
     let changes = store
-        .replace_library(&[entry("a2", "/tv/a.mkv")], &[], 2)
+        .replace_library(
+            &[
+                entry("a2", "/tv/a.mkv"),
+                entry("c2", "/tv/c.mkv"),
+                entry("d", "/tv/d.mkv"),
+            ],
+            &[],
+            2,
+        )
         .unwrap();
 
-    assert_eq!(changes.renamed, [(MediaId::new("a"), MediaId::new("a2"))]);
+    assert_eq!(
+        changes.renamed,
+        [
+            (MediaId::new("a"), MediaId::new("a2")),
+            (MediaId::new("c"), MediaId::new("c2"))
+        ]
+    );
     assert_eq!(changes.vanished, ids(&["b"]));
     assert!(changes.resized.is_empty());
-    for channel in [1, 2] {
-        let events = store.events_between(channel, 0, 100).unwrap();
-        assert_eq!(events[0].media_id.as_str(), "a2");
-        store.resolve(&events[0].media_id).unwrap();
-    }
+    assert_eq!(played(&store, 1), ids(&["a2", "c2", "d", "a2"]));
+    assert_eq!(played(&store, 2), ids(&["a2"]));
+    store.resolve(&MediaId::new("a2")).unwrap();
+
+    // A later sync on the same connection renames again.
+    store
+        .replace_library(
+            &[
+                entry("a3", "/tv/a.mkv"),
+                entry("c2", "/tv/c.mkv"),
+                entry("d", "/tv/d.mkv"),
+            ],
+            &[],
+            3,
+        )
+        .unwrap();
+    assert_eq!(played(&store, 1), ids(&["a3", "c2", "d", "a3"]));
+    assert_eq!(played(&store, 2), ids(&["a3"]));
 }
 
 #[test]

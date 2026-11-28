@@ -327,10 +327,13 @@ fn run(
             }
         }
         while !in_gap && out.at_ms < limit {
+            // What to go back to if the program is taken back. A copy of the
+            // lane's pool and the rotations for every program would cost more
+            // than scheduling it.
             let saved = hard_stop.then(|| {
+                clips.mark();
                 (
-                    pickers[lane].clone(),
-                    clips.clone(),
+                    pickers[lane].as_ref().map_or(0, Picker::place),
                     short_breaks,
                     out.events.len(),
                     out.at_ms,
@@ -426,12 +429,14 @@ fn run(
                 runtime,
                 EventKind::Program,
             )?;
-            if let Some((picker, saved_clips, saved_short, len, at_ms)) = saved
+            if let Some((place, saved_short, len, at_ms)) = saved
                 && (out.at_ms > span.end_ms || probe_for.is_some())
             {
                 let overran = out.at_ms > span.end_ms;
-                pickers[lane] = picker;
-                clips = saved_clips;
+                if let Some(picker) = &mut pickers[lane] {
+                    picker.return_to(place);
+                }
+                clips.rewind();
                 short_breaks = saved_short;
                 out.events.truncate(len);
                 out.at_ms = probe_for.take().unwrap_or(at_ms);
@@ -709,7 +714,6 @@ fn distinct<'a>(items: impl Iterator<Item = &'a MediaItem>) -> Vec<&'a MediaItem
 }
 
 /// One pool's shuffle: what it picks from and what is cooling down.
-#[derive(Clone)]
 struct Cooldown<'a> {
     playable: Vec<&'a MediaItem>,
     position: HashMap<&'a str, usize>,
@@ -783,7 +787,6 @@ impl<'a> Cooldown<'a> {
 
 /// Chooses the next item to play from one lane. At least one item has a
 /// runtime above 0.
-#[derive(Clone)]
 enum Picker<'a> {
     Sequential {
         /// Every distinct pool item, zero runtimes included, because the cursor
@@ -933,6 +936,23 @@ impl<'a> Picker<'a> {
                 let draw = rng.below_u64(total);
                 pools[cumulative.partition_point(|&sum| sum <= draw)].pick(&mut rng)
             }
+        }
+    }
+
+    /// A sequential lane's next position. It is all that [`next`](Self::next)
+    /// changes: a shuffle's picks count only once they are
+    /// [recorded](Self::record).
+    fn place(&self) -> usize {
+        match self {
+            Self::Sequential { next, .. } => *next,
+            Self::Shuffle { .. } | Self::Weighted { .. } => 0,
+        }
+    }
+
+    /// Takes back the picks since [`place`](Self::place) gave `place`.
+    fn return_to(&mut self, place: usize) {
+        if let Self::Sequential { next, .. } = self {
+            *next = place;
         }
     }
 

@@ -758,14 +758,14 @@ fn a_shuffle_extended_twice_matches_one_unbroken_run() {
 
 #[test]
 fn a_shuffle_extend_reads_back_past_ids_no_longer_in_the_pool() {
-    // 40 items of 3 days: N - k = 30, and one page is 80 rows. The newest 60
-    // stored programs are no longer in the pool, so the 30 cooling items lie
-    // beyond the first page.
+    // 40 items of 3 days: N - k = 30, and one page is 256 rows. The newest
+    // 300 stored programs are no longer in the pool, so the 30 cooling items
+    // lie beyond the first page.
     let items: Vec<MediaItem> = (0..40)
         .map(|i| item(&format!("p{i}"), 3 * 24 * 60))
         .collect();
     let mut history: Vec<String> = (0..30).map(|i| format!("p{i}")).collect();
-    history.extend((0..60).map(|i| format!("x{i}")));
+    history.extend((0..300).map(|i| format!("x{i}")));
     let mut store = setup();
     let channel = channel(3, Mode::Shuffle);
     let now = at(2026, 6, 1, 12, 0);
@@ -2033,7 +2033,7 @@ fn a_weighted_extend_resumed_later_matches_one_unbroken_run() {
 #[test]
 fn a_weighted_extend_reads_back_past_ids_no_longer_in_any_pool() {
     // Items of 3 days: x has 12 (cooling 9) and y has 4 (cooling 3), and one
-    // page is 32 rows. The newest 40 stored programs are in no pool, so the
+    // page is 256 rows. The newest 300 stored programs are in no pool, so the
     // items cooling down lie beyond the first page.
     let pools = vec![
         (tag("x"), named("x", 12, 3 * 24 * 60)),
@@ -2046,7 +2046,7 @@ fn a_weighted_extend_reads_back_past_ids_no_longer_in_any_pool() {
     };
     let mut history: Vec<String> = (0..9).map(|i| format!("x{i}")).collect();
     history.extend((0..3).map(|i| format!("y{i}")));
-    history.extend((0..40).map(|i| format!("gone{i}")));
+    history.extend((0..300).map(|i| format!("gone{i}")));
     let now = at(2026, 6, 1, 12, 0);
     let count = i64::try_from(history.len()).unwrap();
     let old: Vec<Event> = (0..count)
@@ -3274,9 +3274,11 @@ fn clip_events_are_never_fitted() {
     assert_eq!((fitted.fit, fitted.events), (Fit::Exact, vec![event]));
 }
 
+mod golden;
 mod grid;
 mod interstitials;
 mod sign_off;
+mod timing;
 
 // Following library changes.
 

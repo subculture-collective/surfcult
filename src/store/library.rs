@@ -57,13 +57,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::database(action))?;
         let changes = reconcile_with_cache(&tx, entries)?;
-        for (old, new) in &changes.renamed {
-            tx.execute(
-                "UPDATE events SET media_id = ?2 WHERE media_id = ?1",
-                params![old.as_str(), new.as_str()],
-            )
-            .map_err(StoreError::database(action))?;
-        }
+        rename_events(&tx, &changes.renamed)?;
         // Chapters, streams, labels and collection members go with their parents.
         tx.execute_batch("DELETE FROM library_collections; DELETE FROM library_items;")
             .map_err(StoreError::database(action))?;
@@ -105,6 +99,31 @@ impl Store {
                  WHERE kind = ?1 AND name = ?2)"
             ),
             &[&label_kind, &name],
+        )
+    }
+
+    /// The cached items a channel playing `plays` may schedule whose id or
+    /// series id is one of `members`, in sync order: what a collection with
+    /// those members is made of. The primary key and migration 0009's series
+    /// index find them, so this reads only their rows.
+    pub fn library_member_items(
+        &self,
+        plays: Plays,
+        members: &[MediaId],
+    ) -> Result<Vec<LibraryEntry>, StoreError> {
+        // One JSON array, so any number of members fits in one parameter.
+        let members: Vec<&str> = members.iter().map(MediaId::as_str).collect();
+        let members = serde_json::Value::from(members).to_string();
+        // A union of two lists of ids rather than an `OR` of two conditions,
+        // which SQLite would answer by reading every item.
+        self.library_items_where(
+            &format!(
+                "{} AND i.id IN (SELECT value FROM json_each(?1) UNION ALL \
+                 SELECT e.id FROM library_items e \
+                 WHERE e.series_id IN (SELECT value FROM json_each(?1)))",
+                kind_filter(plays, "i"),
+            ),
+            &[&members],
         )
     }
 
@@ -436,6 +455,17 @@ impl MediaSource for Store {
         Ok(entries.into_iter().map(|entry| entry.item).collect())
     }
 
+    fn member_items(
+        &self,
+        plays: Plays,
+        members: &[MediaId],
+    ) -> Result<Vec<MediaItem>, SourceError> {
+        let entries = self
+            .library_member_items(plays, members)
+            .map_err(unavailable)?;
+        Ok(entries.into_iter().map(|entry| entry.item).collect())
+    }
+
     fn series_episodes(&self, plays: Plays, name: &str) -> Result<Vec<MediaItem>, SourceError> {
         let entries = self
             .library_series_episodes(plays, name)
@@ -528,6 +558,38 @@ fn reconcile_with_cache(
         })
         .collect();
     Ok(reconcile(&old, &new))
+}
+
+/// Gives every stored event of a renamed item its new id, in one pass over
+/// the events. No index covers `media_id`, so one update for each rename would
+/// read every event once per renamed item. `renamed` holds `(old id, new id)`
+/// pairs: no old id twice, and no new id that is also an old one
+/// ([`reconcile`]).
+fn rename_events(tx: &Transaction<'_>, renamed: &[(MediaId, MediaId)]) -> Result<(), StoreError> {
+    if renamed.is_empty() {
+        return Ok(());
+    }
+    let failed = || StoreError::database("renaming scheduled items");
+    tx.execute_batch(
+        "CREATE TEMP TABLE renames (old TEXT PRIMARY KEY, new TEXT NOT NULL) WITHOUT ROWID",
+    )
+    .map_err(failed())?;
+    {
+        let mut insert = tx
+            .prepare("INSERT INTO temp.renames (old, new) VALUES (?1, ?2)")
+            .map_err(failed())?;
+        for (old, new) in renamed {
+            insert
+                .execute(params![old.as_str(), new.as_str()])
+                .map_err(failed())?;
+        }
+    }
+    tx.execute_batch(
+        "UPDATE events SET media_id = (SELECT new FROM temp.renames WHERE old = events.media_id)
+         WHERE media_id IN (SELECT old FROM temp.renames);
+         DROP TABLE temp.renames",
+    )
+    .map_err(failed())
 }
 
 /// The SQL condition on the `library_items` row aliased `alias` that keeps
@@ -1270,23 +1332,26 @@ mod tests {
         let songs: Vec<LibraryEntry> = (0..32_000)
             .map(|n| song(&format!("s{n}"), "Rock"))
             .collect();
+        let picks = [collection("Picks", &["m3", "b", "a7", "s5"])];
         let mut few = Store::open_in_memory().unwrap();
-        few.replace_library(&videos, &[], 1).unwrap();
+        let few_entries: Vec<LibraryEntry> = videos.iter().chain(&songs[..10]).cloned().collect();
+        few.replace_library(&few_entries, &picks, 1).unwrap();
         let mut many = Store::open_in_memory().unwrap();
         let all: Vec<LibraryEntry> = videos.iter().chain(&songs).cloned().collect();
-        many.replace_library(&all, &[], 1).unwrap();
+        many.replace_library(&all, &picks, 1).unwrap();
 
         for source in [
+            Source::JellyfinCollection("Picks".into()),
             Source::JellyfinSeries("Series b".into()),
             Source::JellyfinTag("Retro".into()),
             Source::JellyfinGenre("Animation".into()),
             Source::JellyfinLibrary("TV".into()),
         ] {
-            let fake = all
-                .iter()
-                .fold(crate::library::FakeMediaSource::new(), |fake, entry| {
-                    fake.with_item(entry.item.clone())
-                });
+            let fake = all.iter().fold(
+                crate::library::FakeMediaSource::new()
+                    .with_collection("Picks", &["m3", "b", "a7", "s5"]),
+                |fake, entry| fake.with_item(entry.item.clone()),
+            );
             let expected = resolve_pool(1, Plays::Videos, &source, &fake).unwrap();
             let resolve = |store: &Store| {
                 assert_eq!(

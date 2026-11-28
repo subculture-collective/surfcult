@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 
@@ -40,6 +41,28 @@ pub trait MediaSource {
     fn query_items(&self, query: &ItemQuery<'_>) -> Result<Vec<MediaItem>, SourceError> {
         let mut items = self.list_items()?;
         items.retain(|item| query.matches(item));
+        Ok(items)
+    }
+
+    /// The items a collection with these `members` is made of: those a
+    /// channel playing `plays` may schedule whose id, or whose series' id, is
+    /// one of them, in [`MediaSource::list_items`] order. The library cache
+    /// answers this in SQL from indexes, so a collection does not read the
+    /// rest of the library.
+    fn member_items(
+        &self,
+        plays: Plays,
+        members: &[MediaId],
+    ) -> Result<Vec<MediaItem>, SourceError> {
+        let members: HashSet<&MediaId> = members.iter().collect();
+        let mut items = self.query_items(&ItemQuery { plays, label: None })?;
+        items.retain(|item| {
+            members.contains(&item.id)
+                || item
+                    .series
+                    .as_ref()
+                    .is_some_and(|series| members.contains(&series.series_id))
+        });
         Ok(items)
     }
 
