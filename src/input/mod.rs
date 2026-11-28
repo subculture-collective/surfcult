@@ -1,9 +1,12 @@
 //! Keys from the TV remote and keyboards, as the run loop sees them.
 //!
 //! [`Input`] is what the loop reads: the [`Key`]s pressed since the last
-//! poll. [`EvdevInput`] reads them from the Linux input devices with no extra
-//! crate: the Pi's CEC remote (a device whose name contains `vc4-hdmi`) and
-//! every keyboard. [`FakeInput`] hands out keys a test pushed.
+//! poll. [`EvdevInput`] reads them from the Linux input devices: the Pi's CEC
+//! remote (a device whose name contains `vc4-hdmi`) and every keyboard.
+//! [`FakeInput`] hands out keys a test pushed.
+//!
+//! The loop waits between steps in [`EvdevInput::wait`], which a key press
+//! ends at once. [`relay`] makes the messages of a channel end it too.
 //!
 //! Which Linux key codes mean which [`Key`] is the [`KeyMap`]: the `[keys]`
 //! table of `channels.toml` over defaults (see `docs/reference/run.md`).
@@ -14,6 +17,7 @@
 
 mod evdev;
 mod keymap;
+mod wake;
 
 use std::collections::VecDeque;
 
@@ -21,6 +25,7 @@ pub use evdev::{
     Device, EVENT_SIZE, EvdevInput, Origin, RawEvent, key_for, parse_devices, parse_events,
 };
 pub use keymap::{KeyMap, KeyProblem, code_for};
+pub use wake::{Wake, relay};
 
 /// What a key press asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

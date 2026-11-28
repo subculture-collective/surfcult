@@ -184,6 +184,24 @@ impl Driver {
         }
     }
 
+    /// The media of the program events read that start after the event on
+    /// screen ends, in order. A program cut by breaks appears once for each
+    /// segment. Empty when no event is on screen.
+    pub(super) fn programs_after(&self) -> impl Iterator<Item = &MediaId> {
+        let (events, from_ms) = match &self.following {
+            Some(Following {
+                events,
+                on: On::Event(on),
+                ..
+            }) => (events.as_slice(), on.end_ms),
+            _ => (&[][..], 0),
+        };
+        events
+            .iter()
+            .filter(move |e| e.kind == EventKind::Program && e.start_ms >= from_ms)
+            .map(|e| &e.media_id)
+    }
+
     /// Whether a break or filler event is on screen.
     pub(super) fn on_break(&self) -> bool {
         matches!(

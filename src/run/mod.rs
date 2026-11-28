@@ -113,8 +113,12 @@ pub struct Settings {
 /// The overlay layer a music channel's picture is drawn in: the cover card,
 /// or the now-playing line over the visualizer. It is under every other.
 pub const PICTURE_LAYER: u8 = 0;
-/// At most this many covers are kept; past it the kept ones are dropped.
+/// At most this many covers are kept; past it the ones not wanted are
+/// dropped.
 const KEPT_COVERS: usize = 16;
+/// When a song comes on a cover card, the covers of this many of the
+/// channel's next songs are asked for too.
+const PREFETCH_SONGS: usize = 3;
 /// The overlay layer the SCTV watermark is drawn in.
 pub const WATERMARK_LAYER: u8 = 8;
 /// The overlay layer the program guide is drawn in.
@@ -210,6 +214,9 @@ pub struct Tv<P, I> {
     cover_images: HashMap<MediaId, Option<Image>>,
     /// Covers asked for that have not arrived.
     covers_asked: HashSet<MediaId>,
+    /// The cover of the song on the cover card and of the next songs. A
+    /// full cache keeps these.
+    covers_wanted: Vec<MediaId>,
     /// When finished clip probes are next taken from the library.
     clips_due_ms: i64,
     /// The clip issues already logged, so each is logged once.
@@ -274,6 +281,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             covers: None,
             cover_images: HashMap::new(),
             covers_asked: HashSet::new(),
+            covers_wanted: Vec::new(),
             clips_due_ms: 0,
             clip_issues: HashSet::new(),
             waiting_for_clock: false,
@@ -994,7 +1002,8 @@ impl<P: Player, I: Input> Tv<P, I> {
             for (id, image) in covers.take() {
                 self.covers_asked.remove(&id);
                 if self.cover_images.len() >= KEPT_COVERS {
-                    self.cover_images.clear();
+                    let wanted = &self.covers_wanted;
+                    self.cover_images.retain(|kept, _| wanted.contains(kept));
                 }
                 self.cover_images.insert(id, image);
             }
@@ -1021,6 +1030,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             .picture_shown
             .as_ref()
             .filter(|shown| shown.media == media && shown.picture == picture);
+        let new_song = current.is_none();
         if let Some(shown) = current {
             let arrived = shown
                 .cover
@@ -1041,14 +1051,11 @@ impl<P: Player, I: Input> Tv<P, I> {
         let (mut overlay, cover, waiting) = match picture {
             Picture::Cover => {
                 let id = item.album_id.unwrap_or(item.id);
+                if new_song {
+                    self.want_covers(&media, &id, store);
+                }
                 let image = self.cover_images.get(&id).cloned();
                 let waiting = image.is_none() && self.covers.is_some();
-                if waiting
-                    && self.covers_asked.insert(id.clone())
-                    && let Some(covers) = self.covers.as_mut()
-                {
-                    covers.request(&id);
-                }
                 let card = paint::now_playing::card(&song, image.flatten().as_ref());
                 (card, Some(id), waiting)
             }
@@ -1070,6 +1077,43 @@ impl<P: Player, I: Input> Tv<P, I> {
             cover,
             waiting,
         });
+    }
+
+    /// The song `media`, whose cover is `id`, has come on the cover card:
+    /// asks for that cover first, then for those of the next
+    /// [`PREFETCH_SONGS`] songs on the schedule, so each is likely here when
+    /// its song starts. A cover that is kept, even as one that does not
+    /// exist, or already asked for is not asked for again.
+    fn want_covers(&mut self, media: &MediaId, id: &MediaId, store: &Store) {
+        let Some(covers) = self.covers.as_mut() else {
+            return;
+        };
+        let mut next: Vec<&MediaId> = Vec::with_capacity(PREFETCH_SONGS);
+        for song in self.driver.programs_after() {
+            if next.len() == PREFETCH_SONGS {
+                break;
+            }
+            if song != media && !next.contains(&song) {
+                next.push(song);
+            }
+        }
+        let mut wanted = vec![id.clone()];
+        for song in next {
+            // A song the library does not have shows no card either.
+            let Ok(item) = store.resolve(song) else {
+                continue;
+            };
+            let id = item.album_id.unwrap_or(item.id);
+            if !wanted.contains(&id) {
+                wanted.push(id);
+            }
+        }
+        for id in &wanted {
+            if !self.cover_images.contains_key(id) && self.covers_asked.insert(id.clone()) {
+                covers.request(id);
+            }
+        }
+        self.covers_wanted = wanted;
     }
 
     fn channel_config(&self, number: u32) -> Option<&Channel> {

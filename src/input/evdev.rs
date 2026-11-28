@@ -1,4 +1,4 @@
-//! Linux input devices read with `std` alone.
+//! Linux input devices, read with `std` and waited on with `poll(2)`.
 //!
 //! The devices are listed in `/proc/bus/input/devices`. A device is read
 //! when its name contains `vc4-hdmi` (the Pi's CEC remote; its event number
@@ -10,6 +10,10 @@
 //! again every few seconds, so a remote or keyboard that appears later is
 //! picked up and one that goes away is dropped.
 //!
+//! Between two steps the run loop sits in [`EvdevInput::wait`], a `poll(2)`
+//! on the open devices, so a key press ends the wait at once. The keys it
+//! reads are handed out by the next [`Input::poll`].
+//!
 //! Reading needs read access to the device files: on the Pi the user is in
 //! the `input` group. The devices are not grabbed, so the console also sees
 //! the keys; nothing reads them there.
@@ -17,10 +21,16 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
+use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use super::{Input, Key, KeyMap};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+
+use super::wake::Signal;
+use super::{Input, Key, KeyMap, Wake};
 
 /// The size of one `struct input_event`.
 #[cfg(target_pointer_width = "64")]
@@ -168,6 +178,12 @@ pub struct EvdevInput {
     /// Nodes that could not be opened, so the error is logged once.
     refused: HashSet<String>,
     next_scan_ms: i64,
+    /// Keys read and not yet handed out by [`Input::poll`].
+    queued: Vec<Key>,
+    /// What else ends a wait.
+    wake: Option<Wake>,
+    /// A failed `poll(2)` was logged.
+    wait_failed: bool,
 }
 
 impl EvdevInput {
@@ -186,6 +202,56 @@ impl EvdevInput {
             open: BTreeMap::new(),
             refused: HashSet::new(),
             next_scan_ms: i64::MIN,
+            queued: Vec::new(),
+            wake: None,
+            wait_failed: false,
+        }
+    }
+
+    /// Makes a signal on `wake` end [`EvdevInput::wait`] too.
+    pub fn set_wake(&mut self, wake: Wake) {
+        self.wake = Some(wake);
+    }
+
+    /// Waits for `timeout`, or less when a key is pressed, the wake signal
+    /// ([`EvdevInput::set_wake`]) arrives or a signal interrupts the wait.
+    /// Releases and auto-repeats do not end it. The keys read are kept for
+    /// the next [`Input::poll`]; with some kept already it returns at once.
+    pub fn wait(&mut self, timeout: Duration) {
+        let started = Instant::now();
+        while self.queued.is_empty() {
+            let left = timeout.saturating_sub(started.elapsed());
+            let mut fds: Vec<PollFd<'_>> = self
+                .open
+                .values()
+                .map(|open| open.file.as_fd())
+                .chain(self.wake.as_ref().map(AsFd::as_fd))
+                .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
+                .collect();
+            // A timeout too long for the kernel waits without one.
+            let limit = Timespec::try_from(left).ok();
+            match poll(&mut fds, limit.as_ref()) {
+                Ok(0) | Err(Errno::INTR) => return,
+                Ok(_) => {}
+                Err(e) => {
+                    if !self.wait_failed {
+                        eprintln!("surfcult: cannot wait for keys: {e}");
+                        self.wait_failed = true;
+                    }
+                    std::thread::sleep(left);
+                    return;
+                }
+            }
+            let signal = self.wake.as_mut().map_or(Signal::Quiet, Wake::drain);
+            if signal == Signal::Closed {
+                self.wake = None;
+            }
+            // This also drops a device that went away, which would
+            // otherwise end every poll at once.
+            self.read_devices();
+            if signal == Signal::Woken || left.is_zero() {
+                return;
+            }
         }
     }
 
@@ -262,13 +328,10 @@ impl Default for EvdevInput {
     }
 }
 
-impl Input for EvdevInput {
-    fn poll(&mut self, now_ms: i64) -> Vec<Key> {
-        if now_ms >= self.next_scan_ms {
-            self.next_scan_ms = now_ms.saturating_add(RESCAN_MS);
-            self.rescan();
-        }
-        let mut keys = Vec::new();
+impl EvdevInput {
+    /// Reads what the open devices have, without waiting, into the queued
+    /// keys, and drops the devices that went away.
+    fn read_devices(&mut self) {
         let mut gone = Vec::new();
         for (node, open) in &mut self.open {
             let mut chunk = [0; EVENT_SIZE * 32];
@@ -289,7 +352,7 @@ impl Input for EvdevInput {
             }
             let (events, used) = parse_events(&open.pending);
             open.pending.drain(..used);
-            keys.extend(
+            self.queued.extend(
                 events
                     .into_iter()
                     .filter_map(|e| key_for(&self.keys, open.origin, e)),
@@ -300,12 +363,27 @@ impl Input for EvdevInput {
                 eprintln!("surfcult: stopped reading keys from {:?}: {why}", open.name);
             }
         }
-        keys
+    }
+}
+
+impl Input for EvdevInput {
+    fn poll(&mut self, now_ms: i64) -> Vec<Key> {
+        if now_ms >= self.next_scan_ms {
+            self.next_scan_ms = now_ms.saturating_add(RESCAN_MS);
+            self.rescan();
+        }
+        self.read_devices();
+        std::mem::take(&mut self.queued)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    use super::super::relay;
     use super::*;
 
     const KEY_ENTER: u16 = 28;
@@ -467,5 +545,97 @@ H: Handlers=event3
         std::fs::write(&list, listed).unwrap();
         std::fs::rename(dir.path().join("event0"), dir.path().join("event4")).unwrap();
         assert_eq!(input.poll(RESCAN_MS), [Key::Quit]);
+    }
+
+    /// Longer than any test should take, for a wait that must end early.
+    const LONG: Duration = Duration::from_secs(30);
+    /// A wait that must run to its end.
+    const SHORT: Duration = Duration::from_millis(60);
+
+    /// An input reading one remote, whose events the test writes into the
+    /// returned socket.
+    fn with_remote() -> (EvdevInput, UnixStream, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("devices");
+        std::fs::write(&list, "").unwrap();
+        let mut input = EvdevInput::at(KeyMap::default(), &list, dir.path());
+        assert_eq!(input.poll(0), []);
+        let (device, events) = UnixStream::pair().unwrap();
+        device.set_nonblocking(true).unwrap();
+        input.open.insert(
+            "event2".to_string(),
+            Open {
+                file: File::from(OwnedFd::from(device)),
+                origin: Origin::Remote,
+                name: "vc4-hdmi-0".to_string(),
+                pending: Vec::new(),
+            },
+        );
+        (input, events, dir)
+    }
+
+    fn timed(input: &mut EvdevInput, timeout: Duration) -> Duration {
+        let started = Instant::now();
+        input.wait(timeout);
+        started.elapsed()
+    }
+
+    #[test]
+    fn a_key_press_ends_the_wait() {
+        let (mut input, mut events, _dir) = with_remote();
+        let remote = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            events.write_all(&raw(EV_KEY, KEY_UP, PRESS)).unwrap();
+            events
+        });
+        assert!(timed(&mut input, LONG) < LONG);
+        // A key not yet taken ends the next wait at once.
+        assert!(timed(&mut input, LONG) < LONG);
+        assert_eq!(input.poll(1), [Key::Next]);
+        assert_eq!(input.poll(2), []);
+        remote.join().unwrap();
+    }
+
+    #[test]
+    fn a_release_or_a_repeat_does_not_end_the_wait() {
+        let (mut input, mut events, _dir) = with_remote();
+        let mut bytes = raw(EV_KEY, KEY_UP, 0);
+        bytes.extend(raw(EV_KEY, KEY_UP, 2));
+        bytes.extend(raw(0, 0, 0));
+        events.write_all(&bytes).unwrap();
+        assert!(timed(&mut input, SHORT) >= SHORT);
+        assert_eq!(input.poll(1), []);
+        // A wait of no time still reads what is there.
+        events.write_all(&raw(EV_KEY, KEY_DOWN, PRESS)).unwrap();
+        input.wait(Duration::ZERO);
+        assert_eq!(input.poll(2), [Key::Previous]);
+    }
+
+    #[test]
+    fn a_device_that_goes_away_while_waiting_is_dropped() {
+        let (mut input, events, _dir) = with_remote();
+        drop(events);
+        assert!(timed(&mut input, SHORT) >= SHORT);
+        assert!(input.devices().is_empty());
+    }
+
+    #[test]
+    fn a_relayed_message_ends_the_wait() {
+        let (mut input, _events, _dir) = with_remote();
+        let (send, from) = std::sync::mpsc::channel();
+        let (messages, wake) = relay(from).unwrap();
+        input.set_wake(wake);
+        assert!(timed(&mut input, SHORT) >= SHORT);
+        send.send(7).unwrap();
+        assert!(timed(&mut input, LONG) < LONG);
+        assert_eq!(messages.try_recv(), Ok(7));
+        // With the sender gone the wait goes back to its full length.
+        drop(send);
+        assert_eq!(messages.recv(), Err(std::sync::mpsc::RecvError));
+        // The relay's end of the socket may close just after the channel's.
+        while input.wake.is_some() {
+            input.wait(SHORT);
+        }
+        assert!(timed(&mut input, SHORT) >= SHORT);
     }
 }
