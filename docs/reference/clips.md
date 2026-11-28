@@ -62,7 +62,7 @@ Every path is resolved before it is checked: `..` and symlinks are followed, and
 
 ## Rescanning
 
-`ClipLibrary::rescan()` reads the directories again, so added and removed files show up. Durations are cached by resolved path, modified time and size. A file that has not changed is not probed again, which keeps a rescan cheap on the Pi. `surfcult run` rescans at every schedule upkeep, once an hour ([run.md](run.md)). A file being copied in under a name that starts with `.`, as `rsync` does, is ignored until it is renamed into place. A file that failed to probe is cached the same way and stays reported until it changes.
+`ClipLibrary::rescan()` reads the directories again, so added and removed files show up. Durations are cached by resolved path, modified time and size. A file that has not changed is not probed again, which keeps a rescan cheap on the Pi. `surfcult run` rescans at every schedule upkeep, once an hour, with the directory reads off the loop's thread: `ClipLibrary::dirs()` gives the pool directories, `PoolDirs::list()` reads them on the upkeep thread, and `ClipLibrary::relist(listing)` takes what it found without reading a file ([run.md](run.md#schedule-upkeep)). A listing of other pools than the library's is ignored. A file being copied in under a name that starts with `.`, as `rsync` does, is ignored until it is renamed into place. A file that failed to probe is cached the same way and stays reported until it changes.
 
 ## The probe cache
 
@@ -71,7 +71,7 @@ One ffprobe run takes about 0.35 s on the Pi 4B, so probing 2,000 clips takes ab
 - `ClipLibrary::start(pools, prober, known, workers)` lists the pools and takes each file's duration from `known`, the stored results (`Store::clip_probes`), when the resolved path, modified time and size all match. It does not wait for a probe. A restart with unchanged pools probes nothing.
 - Every other file is queued for `workers` background threads; `run` uses two, so at most two ffprobe processes run at once and the other cores stay with MPV. A queued file is in no pool until its probe finishes. A rescan does not queue a file that is already waiting.
 - `ClipLibrary::collect()` takes the finished results without waiting and adds their files to their pools. `run` calls it every 5 seconds.
-- `ClipLibrary::take_changes()` returns the results to store and the paths whose rows to delete: files that left every pool, and stored rows for files that are gone at startup. `Store::save_clip_probes` writes both in one transaction.
+- `ClipLibrary::take_changes()` returns the results to store and the paths whose rows to delete: files that left every pool, and stored rows for files that are gone at startup. `Store::save_clip_probes` writes both in one transaction; in `surfcult run` the upkeep thread does.
 
 A failed probe is stored like a duration, so a bad file is not probed again on every start. A file whose modified time cannot be read is probed at every rescan and not stored. Dropping the library stops the workers; a probe already running finishes first.
 

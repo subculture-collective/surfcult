@@ -3,18 +3,23 @@
 //!
 //! Startup order:
 //!
-//! 1. load `channels.toml` and open the store read-write (migrating it);
+//! 1. load `channels.toml` and open the store read-write (migrating it),
+//!    with its small writes [deferred](Store::defer_busy_writes) while the
+//!    upkeep thread holds the lock;
 //! 2. list the clip pools, taking durations from the store's probe cache
 //!    and probing new or changed files on two background threads;
 //! 3. read the Jellyfin settings from the environment and start the sync
 //!    worker, which fetches the library at once and then every
 //!    `SURFCULT_SYNC_MINUTES` (15);
-//! 4. start MPV with its runtime directory in `$XDG_RUNTIME_DIR/surfcult`
+//! 4. start the schedule upkeep thread (`UpkeepThread`) with a second
+//!    connection to the database; it writes each fetched library and keeps
+//!    the schedules;
+//! 5. start MPV with its runtime directory in `$XDG_RUNTIME_DIR/surfcult`
 //!    (or `/run/user/<uid>/surfcult`), mode 700;
-//! 5. show the stand-by card, extend the schedules (when the clock is
-//!    trusted) and tune the lowest channel;
-//! 6. loop: apply a finished sync, then [`Tv::step`], at least every 20 ms
-//!    and at once for a key press or a web admin request.
+//! 6. show the stand-by card, ask the upkeep thread for an upkeep and tune
+//!    the lowest channel without waiting for it;
+//! 7. loop: [`Tv::step`], at least every 20 ms and at once for a key press
+//!    or a web admin request.
 //!
 //! SIGINT, SIGTERM and SIGHUP set a flag the loop checks, so a Ctrl-C, a
 //! closed SSH session or `systemctl stop` stops the transcodes and MPV
@@ -27,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::upkeep::UpkeepThread;
 use super::{JellyfinCovers, Settings, Tv, clock_trusted, jellyfin_streams};
 use crate::clips::{ClipLibrary, FfprobeProber};
 use crate::config::Config;
@@ -65,7 +71,11 @@ const TICK: Duration = Duration::from_millis(20);
 pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
     let config = Config::load(config_path)
         .map_err(|e| format!("{}: invalid\n{e}", config_path.display()))?;
-    let mut store = Store::open(db_path).map_err(|e| format!("{}: {e}", db_path.display()))?;
+    let open = || Store::open(db_path).map_err(|e| format!("{}: {e}", db_path.display()));
+    let mut store = open()?;
+    store
+        .defer_busy_writes()
+        .map_err(|e| format!("{}: {e}", db_path.display()))?;
     let jellyfin = jellyfin_config()?;
     let settings = settings()?;
     let sync_every = sync_every()?;
@@ -78,6 +88,8 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
 
     let worker = SyncWorker::spawn(JellyfinClient::new(jellyfin.clone()), sync_every)
         .map_err(|e| format!("cannot start the sync thread: {e}"))?;
+    let upkeep = UpkeepThread::spawn(open()?, &config, Some(worker), Box::new(clock_trusted))
+        .map_err(|e| format!("cannot start the schedule upkeep thread: {e}"))?;
     let covers = JellyfinCovers::spawn(JellyfinClient::new(jellyfin.clone()))
         .map_err(|e| format!("cannot start the cover thread: {e}"))?;
     let (resolver, transcodes) = jellyfin_streams(&jellyfin);
@@ -129,13 +141,11 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
         settings,
     );
     tv.set_covers(Box::new(covers));
+    tv.set_upkeep(Box::new(upkeep));
     tv.start(now_ms(), &mut store);
     while !stop.load(Ordering::Relaxed) && !tv.quit_requested() {
         let next_tick = Instant::now() + TICK;
         let now = now_ms();
-        if let Some(result) = worker.apply(&mut store, now) {
-            tv.synced(now, &mut store, result);
-        }
         for command in admin_commands.try_iter() {
             tv.admin(command, now, &mut store);
         }

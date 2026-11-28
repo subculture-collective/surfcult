@@ -3,11 +3,15 @@
 //! `docs/reference/run.md` describes it for operators.
 //!
 //! [`Tv`] holds everything except the [`Store`], which the caller owns and
-//! passes to each call, so the loop is the store's only writer apart from
-//! the sync results it applies. One [`Tv::step`] does what is due at one
-//! moment:
+//! passes to each call. The loop writes only small rows to it: playback
+//! history, substitutions and the viewer's settings. The library and the
+//! schedules are written by the schedule upkeep (`src/run/upkeep.rs`), on its own
+//! thread with its own connection in production. One [`Tv::step`] does what
+//! is due at one moment:
 //!
-//! 1. reads the keys pressed since the last step ([`Input`]);
+//! 1. writes the small rows that waited for the upkeep's lock
+//!    ([`Store::flush_deferred`]) and reads the keys pressed since the last
+//!    step ([`Input`]);
 //! 2. reads the player's events, hands them to the tuner and the driver, and
 //!    ticks the tuner;
 //! 3. when the tuner's sequence has settled, on a program or on the stand-by
@@ -15,7 +19,8 @@
 //! 4. lets the driver move the screen to the next event when one starts;
 //! 5. clears the banner when its time is up, and shows, fades or hides the
 //!    SCTV watermark ([`watermark`]);
-//! 6. keeps every channel's schedule filled when that is due.
+//! 6. takes what the upkeep finished, and asks it to keep every channel's
+//!    schedule filled when that is due.
 //!
 //! Nothing here reads the clock or sleeps: every call takes `now_ms`, so
 //! tests drive the loop with a virtual clock, a
@@ -28,16 +33,21 @@
 //! schedule: a Pi without network time may think it is 1970, and both the
 //! stored events and a new week would be read at the wrong time. Only the
 //! quit key works. The clock is checked again every minute; once it is
-//! trusted the TV starts as it would have: schedules are filled and the
+//! trusted the TV starts as it would have: an upkeep is asked for and the
 //! lowest channel is tuned. A clock that later loses its synchronization
-//! does not bring the slate back; the schedules just wait for it.
+//! does not bring the slate back; the schedules just wait for it (the upkeep
+//! checks the clock itself before each one).
 //!
 //! # Schedules
 //!
 //! Each channel's sources are resolved into program pools from the library
 //! cache in the store and its schedule is extended at startup, after every
-//! sync that was written, and every hour, but only while the clock is
-//! trusted (checked again every minute while it is not). A sync that changed
+//! sync that was written, after a web admin change and every hour, but only
+//! while the clock is trusted (checked again every minute while it is not).
+//! The upkeep does this away from the loop; the loop only says when, and has
+//! the driver read the store again when a channel's schedule changed. At
+//! startup the TV tunes at once: a channel whose schedule is not written yet
+//! shows the stand-by card until the upkeep reports it. A sync that changed
 //! the runtime of an item a channel's schedule plays, or removed one,
 //! regenerates that channel instead, which keeps the next 30 minutes, and
 //! records each program it replaced for a removed item as a substitution. A
@@ -56,26 +66,25 @@ mod now;
 mod streams;
 #[cfg(test)]
 mod tests;
+mod upkeep;
 mod watermark;
 
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use guide::{Guide, clock_with_seconds};
 use menu::{CRT_SETTING, Menu, crt_name, next_crt};
 use watermark::Watermark;
 
 use crate::clips::{Clip, ClipLibrary};
-use crate::config::{Channel, Config, Picture, Source};
+use crate::config::{Channel, Config, Picture};
 use crate::input::{Input, Key};
 use crate::jellyfin::{JellyfinError, SyncReport};
-use crate::library::{LibraryChanges, MediaId, MediaItem, MediaSource, resolve_pool};
+use crate::library::{MediaId, MediaSource};
 use crate::overlay::{self, DEFAULT_BANNER_MS};
 use crate::paint::now_playing::NowPlaying;
 use crate::paint::watermark::Form;
 use crate::paint::{self, Crt, Image};
 use crate::player::{Overlay, Player, PlayerEvent, Slate, VideoArea};
-use crate::schedule::{self, Extended};
 use crate::server::AdminCommand;
 use crate::store::Store;
 use crate::tuner::{State, Timing, Tuner};
@@ -85,10 +94,7 @@ pub use covers::{COVER_SIDE, Covers, JellyfinCovers};
 use driver::{Context, Driver, ProgramStartContext};
 pub use now::{day_lines, now_lines};
 pub use streams::{JellyfinResolver, Streams, Transcodes, jellyfin as jellyfin_streams};
-
-/// A channel's program pools, one per source, as `schedule::extend` takes
-/// them.
-type Pools = Vec<(Source, Vec<MediaItem>)>;
+use upkeep::{Here, Inline, Job, Reply, Upkeep};
 
 /// The loop's durations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,27 +160,8 @@ struct PictureShown {
     waiting: bool,
 }
 
-/// What schedule upkeep remembers between runs.
 /// How often the loop takes finished background clip probes.
 const CLIPS_EVERY_MS: i64 = 5_000;
-
-#[derive(Default)]
-struct Upkeep {
-    due_ms: i64,
-    /// Library changes from syncs that no schedule has followed yet.
-    changes: LibraryChanges,
-    /// Channels whose settings the web admin changed and whose schedule has
-    /// not been regenerated for it yet.
-    reconfigured: BTreeSet<u32>,
-    /// The last problem logged for each channel, so it is logged once.
-    problems: HashMap<u32, String>,
-    clock_logged: bool,
-    /// Each channel's program pools, resolved once and kept until a sync
-    /// writes a new library or the channel's settings change. A music
-    /// channel's genres can hold thousands of songs each, and resolving them
-    /// at every upkeep would hold up the loop for seconds on the Pi.
-    pools: HashMap<u32, Pools>,
-}
 
 /// The TV. See the module documentation.
 pub struct Tv<P, I> {
@@ -203,7 +190,15 @@ pub struct Tv<P, I> {
     watermark_shown: Option<(Form, f32)>,
     /// Each form drawn at full opacity with the CRT pass, made on first use.
     watermark_bitmaps: HashMap<Form, Overlay>,
-    upkeep: Upkeep,
+    /// Where schedule upkeep runs: [`Inline`] unless
+    /// [`set_upkeep`](Self::set_upkeep) gave another.
+    upkeep: Box<dyn Upkeep>,
+    /// When the next upkeep is due, or while the clock slate is up, the next
+    /// clock check.
+    upkeep_due_ms: i64,
+    /// An upkeep's clip listing was asked for and has not come back. The
+    /// keep that follows it covers any upkeep asked for meanwhile.
+    listing: bool,
     /// The picture the player was last told to play programs with.
     picture: Option<Picture>,
     /// What the picture layer shows now.
@@ -256,6 +251,7 @@ impl<P: Player, I: Input> Tv<P, I> {
         }
         let mut numbers: Vec<u32> = config.channels.iter().map(|c| c.number).collect();
         numbers.sort_unstable();
+        let upkeep = Box::new(Inline::new(&config));
         let mut tv = Self {
             config,
             numbers,
@@ -275,7 +271,9 @@ impl<P: Player, I: Input> Tv<P, I> {
             watermark: Watermark::default(),
             watermark_shown: None,
             watermark_bitmaps: HashMap::new(),
-            upkeep: Upkeep::default(),
+            upkeep,
+            upkeep_due_ms: 0,
+            listing: false,
             picture: None,
             picture_shown: None,
             covers: None,
@@ -297,7 +295,14 @@ impl<P: Player, I: Input> Tv<P, I> {
         self.covers = Some(covers);
     }
 
-    /// Shows the stand-by card, fills the schedules and tunes the lowest
+    /// Runs schedule upkeep with `upkeep`, such as an
+    /// `UpkeepThread`, instead of on the loop's
+    /// thread. Call it before [`start`](Self::start).
+    pub fn set_upkeep(&mut self, upkeep: Box<dyn Upkeep>) {
+        self.upkeep = upkeep;
+    }
+
+    /// Shows the stand-by card, asks for an upkeep and tunes the lowest
     /// channel. While the clock is not trusted, shows the clock slate
     /// instead and does the rest once it is.
     pub fn start(&mut self, now_ms: i64, store: &mut Store) {
@@ -309,7 +314,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             );
             self.show_clock_slate();
             self.waiting_for_clock = true;
-            self.upkeep.due_ms = now_ms.saturating_add(self.settings.clock_retry_ms);
+            self.upkeep_due_ms = now_ms.saturating_add(self.settings.clock_retry_ms);
             return;
         }
         if let Err(e) = self.tuner.player_mut().show_standby() {
@@ -318,9 +323,11 @@ impl<P: Player, I: Input> Tv<P, I> {
         self.begin(now_ms, store);
     }
 
-    /// Fills the schedules and tunes the lowest channel.
+    /// Asks for an upkeep and tunes the lowest channel without waiting for
+    /// it. An [`Inline`] upkeep is done before the tune.
     fn begin(&mut self, now_ms: i64, store: &mut Store) {
-        self.keep_schedules(now_ms, store);
+        self.request_upkeep(now_ms, store);
+        self.upkeep_replies(now_ms, store);
         if let Some(&first) = self.numbers.first() {
             self.tune(first, now_ms);
         } else {
@@ -330,6 +337,9 @@ impl<P: Player, I: Input> Tv<P, I> {
 
     /// Does what is due at `now_ms`. See the module documentation.
     pub fn step(&mut self, now_ms: i64, store: &mut Store) {
+        if let Err(e) = store.flush_deferred() {
+            eprintln!("surfcult: {e}");
+        }
         if self.waiting_for_clock {
             self.wait_for_clock(now_ms, store);
             return;
@@ -363,9 +373,10 @@ impl<P: Player, I: Input> Tv<P, I> {
                 self.clips_changed(store);
             }
         }
-        if now_ms >= self.upkeep.due_ms {
-            self.keep_schedules(now_ms, store);
+        if now_ms >= self.upkeep_due_ms {
+            self.request_upkeep(now_ms, store);
         }
+        self.upkeep_replies(now_ms, store);
     }
 
     /// A step while the clock slate is up: only the quit key works, and once
@@ -381,7 +392,9 @@ impl<P: Player, I: Input> Tv<P, I> {
                 self.show_clock_slate();
             }
         }
-        if now_ms < self.upkeep.due_ms {
+        // Syncs the upkeep thread applied meanwhile are logged.
+        self.upkeep_replies(now_ms, store);
+        if now_ms < self.upkeep_due_ms {
             return;
         }
         if (self.clock_trusted)() {
@@ -389,7 +402,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             self.waiting_for_clock = false;
             self.begin(now_ms, store);
         } else {
-            self.upkeep.due_ms = now_ms.saturating_add(self.settings.clock_retry_ms);
+            self.upkeep_due_ms = now_ms.saturating_add(self.settings.clock_retry_ms);
         }
     }
 
@@ -399,11 +412,30 @@ impl<P: Player, I: Input> Tv<P, I> {
         }
     }
 
-    /// The sync worker's newest result was applied to the store at `now_ms`.
-    /// A written library extends every schedule, or regenerates a channel
-    /// whose items changed runtime. A failed sync is logged; the cache keeps
-    /// the last good library.
+    /// A sync result was written to `store` at `now_ms` by something other
+    /// than the upkeep thread, as tests do. The upkeep follows a written
+    /// library as it does its own syncs: every schedule is extended, and a
+    /// channel whose items changed runtime or left is regenerated.
     pub fn synced(
+        &mut self,
+        now_ms: i64,
+        store: &mut Store,
+        result: Result<SyncReport, JellyfinError>,
+    ) {
+        if let Ok(report) = &result
+            && report.written
+        {
+            self.send_upkeep(Job::Library(report.changes.clone()), store);
+        }
+        self.sync_done(now_ms, store, result);
+        self.upkeep_replies(now_ms, store);
+    }
+
+    /// Logs a sync's result, and asks for an upkeep when it wrote a new
+    /// library. A failed sync is logged; the cache keeps the last good
+    /// library. An unchanged library leaves the schedules as they were; the
+    /// hourly upkeep keeps them filled.
+    fn sync_done(
         &mut self,
         now_ms: i64,
         store: &mut Store,
@@ -418,10 +450,7 @@ impl<P: Player, I: Input> Tv<P, I> {
                     report.skipped,
                     if report.written { "" } else { ", unchanged" }
                 );
-                if report.written {
-                    self.upkeep.pools.clear();
-                }
-                let changes = report.changes;
+                let changes = &report.changes;
                 if !changes.is_empty() {
                     eprintln!(
                         "surfcult: library changed: {} renamed, {} with a new runtime, {} gone",
@@ -430,14 +459,9 @@ impl<P: Player, I: Input> Tv<P, I> {
                         changes.vanished.len()
                     );
                 }
-                let pending = &mut self.upkeep.changes;
-                pending.renamed.extend(changes.renamed);
-                pending.resized.extend(changes.resized);
-                pending.vanished.extend(changes.vanished);
-                // An unchanged library leaves the schedules as they were;
-                // the hourly upkeep keeps them filled.
-                if report.written || !pending.is_empty() {
-                    self.keep_schedules(now_ms, store);
+                // While the clock slate is up, the start asks for one.
+                if report.written && !self.waiting_for_clock {
+                    self.request_upkeep(now_ms, store);
                 }
             }
             Err(e) => {
@@ -487,21 +511,24 @@ impl<P: Player, I: Input> Tv<P, I> {
 
     /// Takes the channels of `config`, the file the web admin just wrote,
     /// and regenerates the schedule of each channel whose settings changed
-    /// from 30 minutes on ([`schedule::FREEZE_MS`]). The rest of `config` is
+    /// from 30 minutes on ([`crate::schedule::FREEZE_MS`]). The rest of `config` is
     /// the same as the running one; the server checks that.
     fn reconfigure(&mut self, config: Config, now_ms: i64, store: &mut Store) {
+        let mut changed = Vec::new();
         for channel in &config.channels {
             if self.channel_config(channel.number) != Some(channel) {
                 eprintln!(
                     "surfcult: channel {} changed in the web admin; regenerating its schedule",
                     channel.number
                 );
-                self.upkeep.reconfigured.insert(channel.number);
-                self.upkeep.pools.remove(&channel.number);
+                changed.push(channel.number);
             }
         }
         self.config.channels = config.channels;
-        self.keep_schedules(now_ms, store);
+        let channels = self.config.channels.clone();
+        self.send_upkeep(Job::Reconfigure { channels, changed }, store);
+        self.request_upkeep(now_ms, store);
+        self.upkeep_replies(now_ms, store);
     }
 
     pub fn player(&self) -> &P {
@@ -1120,74 +1147,59 @@ impl<P: Player, I: Input> Tv<P, I> {
         self.config.channels.iter().find(|c| c.number == number)
     }
 
-    /// Extends every channel's schedule. After a sync changed the library, a
-    /// channel whose schedule plays an item that changed runtime or left is
-    /// regenerated instead ([`schedule::reschedule`]). Does nothing but wait
-    /// while the clock is not trusted; the changes wait too.
-    fn keep_schedules(&mut self, now_ms: i64, store: &mut Store) {
-        if !(self.clock_trusted)() {
-            if !self.upkeep.clock_logged {
-                eprintln!(
-                    "surfcult: the clock is not synchronized; schedules are not written until it is"
-                );
-                self.upkeep.clock_logged = true;
-            }
-            self.upkeep.due_ms = now_ms.saturating_add(self.settings.clock_retry_ms);
-            return;
+    /// Asks for an upkeep: first the clip listing, unless one is on its way
+    /// already, and the next upkeep is due an hour from now.
+    fn request_upkeep(&mut self, now_ms: i64, store: &mut Store) {
+        self.upkeep_due_ms = now_ms.saturating_add(self.settings.upkeep_every_ms);
+        if !self.listing {
+            self.listing = true;
+            self.send_upkeep(Job::List(self.clips.dirs()), store);
         }
-        self.upkeep.clock_logged = false;
-        self.upkeep.due_ms = now_ms.saturating_add(self.settings.upkeep_every_ms);
-        let changes = std::mem::take(&mut self.upkeep.changes);
-        // Clips added to or removed from a pool since the last upkeep count
-        // from here on. Unchanged files are not probed again; new and
-        // changed ones are probed in the background and join their pools
-        // when done.
-        let queued = self.clips.rescan();
-        if queued > 0 {
-            eprintln!("surfcult: probing {queued} new clips");
-        }
-        self.clips_changed(store);
-        let pools_now = self.clips.pools();
-        for channel in &self.config.channels {
-            let n = channel.number;
-            let pools = match self.upkeep.pools.entry(n) {
-                Entry::Occupied(cached) => &*cached.into_mut(),
-                Entry::Vacant(slot) => match resolve_pools(channel, store) {
-                    Ok(pools) => &*slot.insert(pools),
-                    Err(why) => {
-                        if self.upkeep.problems.get(&n) != Some(&why) {
-                            eprintln!("surfcult: {why}; its schedule is not extended");
-                            self.upkeep.problems.insert(n, why);
-                        }
-                        continue;
+    }
+
+    fn send_upkeep(&mut self, job: Job, store: &mut Store) {
+        let here = Here {
+            store,
+            clock_trusted: &mut *self.clock_trusted,
+        };
+        self.upkeep.send(job, here);
+    }
+
+    /// Takes every reply the upkeep has ready, without waiting. A clip
+    /// listing is taken into the clip library, whose pools then go with the
+    /// keep; a keep that changed a schedule has the driver read the store
+    /// again; a sync the upkeep thread applied is logged.
+    fn upkeep_replies(&mut self, now_ms: i64, store: &mut Store) {
+        while let Some(reply) = self.upkeep.poll() {
+            match reply {
+                Reply::Listed(listing) => {
+                    self.listing = false;
+                    // Clips added to or removed from a pool since the last
+                    // upkeep count from here on. Unchanged files are not
+                    // probed again; new and changed ones are probed in the
+                    // background and join their pools when done.
+                    let queued = self.clips.relist(listing);
+                    if queued > 0 {
+                        eprintln!("surfcult: probing {queued} new clips");
                     }
-                },
-            };
-            let tz = self.config.timezone;
-            let reconfigured = self.upkeep.reconfigured.contains(&n);
-            let result = if reconfigured {
-                schedule::regenerate(store, channel, pools, pools_now, tz, now_ms, true)
-            } else if changes.is_empty() {
-                schedule::extend(store, channel, pools, pools_now, tz, now_ms, true)
-            } else {
-                schedule::reschedule(store, channel, pools, pools_now, tz, now_ms, &changes)
-            };
-            match result {
-                Ok(Extended::Generated { .. } | Extended::UpToDate { .. }) => {
-                    self.upkeep.problems.remove(&n);
-                    self.upkeep.reconfigured.remove(&n);
+                    self.clips_changed(store);
+                    let clips = self.clips.pools().to_vec();
+                    self.send_upkeep(Job::Keep { now_ms, clips }, store);
                 }
-                Ok(Extended::ClockNotTrusted) => {}
-                Err(e) => {
-                    let why = format!("channel {n}: cannot extend the schedule: {e}");
-                    if self.upkeep.problems.get(&n) != Some(&why) {
-                        eprintln!("surfcult: {why}");
-                        self.upkeep.problems.insert(n, why);
+                Reply::Kept {
+                    clock_trusted,
+                    changed,
+                } => {
+                    if !clock_trusted {
+                        self.upkeep_due_ms = now_ms.saturating_add(self.settings.clock_retry_ms);
+                    }
+                    if !changed.is_empty() {
+                        self.driver.invalidate();
                     }
                 }
+                Reply::Synced(result) => self.sync_done(now_ms, store, result),
             }
         }
-        self.driver.invalidate();
     }
 }
 
@@ -1205,12 +1217,11 @@ impl<P: Player, I: Input> Tv<P, I> {
         self.tuner.set_tune_in(tune_in);
     }
 
+    /// Has the upkeep store the probe results since the last call.
     fn save_clip_probes(&mut self, store: &mut Store) {
         let changes = self.clips.take_changes();
-        if !changes.is_empty()
-            && let Err(e) = store.save_clip_probes(&changes)
-        {
-            eprintln!("surfcult: cannot store clip durations: {e}");
+        if !changes.is_empty() {
+            self.send_upkeep(Job::SaveProbes(changes), store);
         }
     }
 
@@ -1232,22 +1243,4 @@ fn filler<'a>(config: &Config, clips: &'a ClipLibrary, number: Option<u32>) -> &
         .and_then(|channel| channel.filler.as_deref())
         .and_then(|pool| clips.pool(pool))
         .map_or(&[], |pool| pool.clips())
-}
-
-/// The program pool of each of `channel`'s sources, or every reason one
-/// cannot be resolved, joined.
-fn resolve_pools(channel: &Channel, store: &Store) -> Result<Pools, String> {
-    let mut pools = Vec::new();
-    let mut problems = Vec::new();
-    for source in channel.plan.sources() {
-        match resolve_pool(channel.number, channel.plays(), source, store) {
-            Ok(items) => pools.push((source.clone(), items)),
-            Err(e) => problems.push(e.to_string()),
-        }
-    }
-    if problems.is_empty() {
-        Ok(pools)
-    } else {
-        Err(problems.join("; "))
-    }
 }
