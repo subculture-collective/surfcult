@@ -1716,7 +1716,11 @@ fn a_cover_channel_shows_the_card_for_each_song_and_hides_it_for_a_break() {
     // The card shows as soon as the song is on, with the mark until the
     // cover arrives; the cover is asked for by the album's id.
     assert_eq!(picture_layer(&live), [CARD]);
-    assert_eq!(*covers.asked.borrow(), [MediaId::new("alb")]);
+    // The next song's cover is asked for with it, after it.
+    assert_eq!(
+        *covers.asked.borrow(),
+        [MediaId::new("alb"), MediaId::new("single")]
+    );
     rig.step(T + 3_000);
     assert_eq!(picture_layer(&rig.take()), []);
     covers
@@ -1739,7 +1743,8 @@ fn a_cover_channel_shows_the_card_for_each_song_and_hides_it_for_a_break() {
         picture_layer(&at_break),
         [Command::ClearOverlay(PICTURE_LAYER)]
     );
-    // The next song gets its own card; with no album it asks for its own image.
+    // The next song gets its own card. With no album its cover is its own
+    // image, already asked for.
     rig.step(T + MIN + 30_000);
     rig.fake().program_started(0);
     rig.step(T + MIN + 30_020);
@@ -1754,6 +1759,110 @@ fn a_cover_channel_shows_the_card_for_each_song_and_hides_it_for_a_break() {
         picture_layer(&rig.take()),
         [Command::ClearOverlay(PICTURE_LAYER)]
     );
+}
+
+/// Replaces the library with songs, each `(id, album id)`.
+fn songs(rig: &mut Rig, songs: &[(&str, &str)]) {
+    let entries: Vec<LibraryEntry> = songs
+        .iter()
+        .map(|(id, album)| LibraryEntry {
+            item: MediaItem {
+                album_id: Some(MediaId::new(*album)),
+                ..MediaItem::new(*id, *id, MediaKind::Song, 4 * MIN as u64)
+            },
+            path: None,
+        })
+        .collect();
+    rig.store.replace_library(&entries, &[], 0).unwrap();
+}
+
+#[test]
+fn a_song_asks_for_the_covers_of_the_next_three_songs_once() {
+    let mut rig = Rig::music("cover");
+    let covers = TestCovers::default();
+    rig.tv.set_covers(Box::new(covers.clone()));
+    songs(
+        &mut rig,
+        &[
+            ("s1", "a1"),
+            ("s2", "a2"),
+            ("s3", "a2"),
+            ("s4", "a3"),
+            ("s5", "a4"),
+        ],
+    );
+    let ad1 = rig.clip("ad1.mp4");
+    rig.write(
+        3,
+        &[
+            program(T - MIN, T + MIN, "s1", 0),
+            event(T + MIN, T + MIN + 30_000, &ad1, 0, EventKind::Break),
+            // The rest of the song on screen is not one of the next songs.
+            program(T + MIN + 30_000, T + 2 * MIN, "s1", 2 * MIN as u64),
+            program(T + 2 * MIN, T + 6 * MIN, "s2", 0),
+            program(T + 6 * MIN, T + 10 * MIN, "s3", 0),
+            program(T + 10 * MIN, T + 14 * MIN, "s4", 0),
+            program(T + 14 * MIN, T + 18 * MIN, "s5", 0),
+        ],
+    );
+    rig.start();
+    rig.go_live(T);
+    let ids = |names: &[&str]| names.iter().map(|n| MediaId::new(*n)).collect::<Vec<_>>();
+    // s2, s3 (on s2's album) and s4; s5 is further off.
+    assert_eq!(*covers.asked.borrow(), ids(&["a1", "a2", "a3"]));
+
+    // a1 arrives; a2 does not exist.
+    covers.answers.borrow_mut().extend([
+        (MediaId::new("a1"), Some(cover_png())),
+        (MediaId::new("a2"), None),
+    ]);
+    rig.step(T + 3_000);
+    rig.take();
+
+    // At s2 only s5's cover is new. a3 is still on its way, and a2 is not
+    // asked for again though its song has the mark.
+    rig.step(T + MIN);
+    rig.step(T + MIN + 30_000);
+    rig.step(T + 2 * MIN);
+    rig.fake().program_started(0);
+    rig.step(T + 2 * MIN + 20);
+    assert_eq!(*covers.asked.borrow(), ids(&["a1", "a2", "a3", "a4"]));
+    rig.take();
+    rig.press(Key::Guide, T + 3 * MIN);
+    rig.press(Key::Back, T + 3 * MIN + 20);
+    assert_eq!(picture_layer(&rig.take()).last(), Some(&CARD));
+    assert_eq!(*covers.asked.borrow(), ids(&["a1", "a2", "a3", "a4"]));
+}
+
+#[test]
+fn a_full_cover_cache_keeps_the_covers_on_screen_and_coming_up() {
+    let mut rig = Rig::music("cover");
+    let covers = TestCovers::default();
+    rig.tv.set_covers(Box::new(covers.clone()));
+    rig.write(
+        3,
+        &[
+            program(T - MIN, T + 10 * MIN, "song", 0),
+            program(T + 10 * MIN, T + 20 * MIN, "single", 0),
+        ],
+    );
+    rig.start();
+    rig.go_live(T);
+    covers.answers.borrow_mut().extend([
+        (MediaId::new("alb"), Some(cover_png())),
+        (MediaId::new("single"), Some(cover_png())),
+    ]);
+    rig.step(T + 3_000);
+    // Late answers for covers no longer wanted fill the cache past its cap.
+    covers
+        .answers
+        .borrow_mut()
+        .extend((0..2 * KEPT_COVERS).map(|n| (MediaId::new(format!("old{n}")), None)));
+    rig.step(T + 3_020);
+    assert!(rig.tv.cover_images.len() <= KEPT_COVERS);
+    for id in ["alb", "single"] {
+        assert!(rig.tv.cover_images[&MediaId::new(id)].is_some(), "{id}");
+    }
 }
 
 #[test]
