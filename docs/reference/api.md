@@ -83,7 +83,7 @@ The guide as XMLTV (`application/xml`), for external guide clients. It lists eve
 
 ## Controlling the TV
 
-Inside `surfcult run`, the admin can change what the TV does. The run loop reads each request at its next step, within about 20 ms, and does what the remote or the Picture menu would. Under `surfcult serve` there is no TV: `/tv` says so and the two `POST`s answer `503`. Both need the token like every read. They take JSON only (`Content-Type: application/json`), so a plain form on another site cannot send one; a body that is not JSON gets `415`, and JSON of the wrong shape `422`.
+Inside `surfcult run`, the admin can change what the TV does. Each request wakes the run loop, which reads it at once and does what the remote or the Picture menu would. Under `surfcult serve` there is no TV: `/tv` says so and the two `POST`s answer `503`. Both need the token like every read. They take JSON only (`Content-Type: application/json`), so a plain form on another site cannot send one; a body that is not JSON gets `415`, and JSON of the wrong shape `422`.
 
 ### `GET /tv`
 

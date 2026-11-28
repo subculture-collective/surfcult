@@ -807,6 +807,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "signal-hook",

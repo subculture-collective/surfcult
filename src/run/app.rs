@@ -13,7 +13,8 @@
 //!    (or `/run/user/<uid>/surfcult`), mode 700;
 //! 5. show the stand-by card, extend the schedules (when the clock is
 //!    trusted) and tune the lowest channel;
-//! 6. loop: apply a finished sync, then [`Tv::step`], every 20 ms.
+//! 6. loop: apply a finished sync, then [`Tv::step`], at least every 20 ms
+//!    and at once for a key press or a web admin request.
 //!
 //! SIGINT, SIGTERM and SIGHUP set a flag the loop checks, so a Ctrl-C, a
 //! closed SSH session or `systemctl stop` stops the transcodes and MPV
@@ -29,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::{JellyfinCovers, Settings, Tv, clock_trusted, jellyfin_streams};
 use crate::clips::{ClipLibrary, FfprobeProber};
 use crate::config::Config;
-use crate::input::EvdevInput;
+use crate::input::{self, EvdevInput};
 use crate::jellyfin::{ApiKey, JellyfinClient, JellyfinConfig, SyncWorker};
 use crate::paint::Crt;
 use crate::player::mpv::{MpvConfig, MpvPlayer};
@@ -54,8 +55,9 @@ const DEFAULT_SYNC_MINUTES: u64 = 15;
 /// to MPV.
 const PROBE_WORKERS: usize = 2;
 
-/// How often the loop runs. The stand-by card's glitch needs a poll at
-/// least every 50 ms.
+/// The longest from the start of one step to the next. A key press or a web
+/// admin request starts the next one sooner. The stand-by card's glitch
+/// needs a poll at least every 50 ms.
 const TICK: Duration = Duration::from_millis(20);
 
 /// Runs the TV with the config at `config_path` and the database at
@@ -112,11 +114,15 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
         Control::new(commands, status.clone(), config_path.to_path_buf()),
     );
 
-    let keys = config.keys.clone();
+    // A request ends the loop's wait, as a key press does.
+    let (admin_commands, wake) = input::relay(admin_commands)
+        .map_err(|e| format!("cannot start the web admin's wake thread: {e}"))?;
+    let mut remote = EvdevInput::new(config.keys.clone());
+    remote.set_wake(wake);
     let mut tv = Tv::new(
         config,
         player,
-        EvdevInput::new(keys),
+        remote,
         clips,
         Box::new(transcodes),
         Box::new(clock_trusted),
@@ -124,9 +130,8 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
     );
     tv.set_covers(Box::new(covers));
     tv.start(now_ms(), &mut store);
-    let mut next_tick = Instant::now();
     while !stop.load(Ordering::Relaxed) && !tv.quit_requested() {
-        next_tick += TICK;
+        let next_tick = Instant::now() + TICK;
         let now = now_ms();
         if let Some(result) = worker.apply(&mut store, now) {
             tv.synced(now, &mut store, result);
@@ -139,15 +144,11 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
             channel: tv.channel(),
             crt: tv.crt(),
         };
-        // Sleep to the next tick, not a whole tick after the step, so a slow
-        // step does not add its own time to the next key press. After a step
+        // Wait to the next tick, not a whole tick after the step, so the
+        // steps stay a tick apart. A key press ends the wait. After a step
         // longer than a tick the loop starts again at once.
-        let now = Instant::now();
-        if next_tick > now {
-            std::thread::sleep(next_tick - now);
-        } else {
-            next_tick = now;
-        }
+        tv.input_mut()
+            .wait(next_tick.saturating_duration_since(Instant::now()));
     }
     eprintln!("surfcult: stopping");
     tv.shut_down();
