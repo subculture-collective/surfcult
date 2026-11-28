@@ -40,11 +40,10 @@ Hardware decoding: `--hwdec=drm,v4l2m2m` asks for the Pi's H.265 decoder, then i
 | `stop` | `stop` |
 | `show_overlay(id, overlay)` | writes the BGRA pixels to `overlay-<id>.bgra` in the runtime directory, then `overlay-add <id> <x> <y> <file> 0 bgra <w> <h> <w*4>` |
 | `clear_overlay(id)` | `overlay-remove <id>` |
-| `show_banner(banner)` | draws the banner with `paint::banner`, runs the CRT pass at `MpvConfig::crt` (Heavy by default), writes it to `overlay-63.bgra` and sends `overlay-add 63 ...` |
+| `show_banner(bitmap)` | writes the bitmap the caller drew (the run loop, with `paint::banner` and `paint::finish`) to `overlay-63.bgra` and sends `overlay-add 63 ...`; the player draws nothing itself |
 | `clear_banner` | `overlay-remove 63`, only when the banner is up |
 | `show_overlay_rows(id, overlay, first_row, rows)` | writes the whole bitmap to `overlay-<id>.bgra`, then `overlay-add` with the offset `first_row * width * 4` and the height `rows`, so only those rows show, at the overlay's `y` |
 | `scroll_overlay(id, first_row, rows)` | `overlay-add` again with the same file and a new offset, without writing it; an error if the layer shows nothing or the rows are outside the bitmap. The player remembers each layer's place and size for this until it is cleared or MPV restarts |
-| `set_crt(crt)` | sets `MpvConfig::crt`, the CRT pass on the banner, from its next showing |
 | `set_picture(picture)` | sends nothing; programs appended from then on get one more `loadfile` option: `vid=no` for `Picture::Cover`, `lavfi-complex=<VISUALIZER>` for `Picture::Visualizer`, none for `None`. The player keeps it across restarts. See [Songs](#songs) |
 | `set_video_area(area)` | `set_property` `video-margin-ratio-left` and `video-margin-ratio-bottom`: 0.5 each for `VideoArea::TopRight`, which leaves the top-right quarter for the video while the guide is open, and 0 for `Full`. MPV keeps them across files; a restart puts them back to 0 |
 

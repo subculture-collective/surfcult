@@ -95,7 +95,6 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
     let streams = jellyfin_streams(&jellyfin)
         .map_err(|e| format!("cannot start the stream lookup threads: {e}"))?;
     let mut mpv = MpvConfig::new(runtime_dir()?).with_display(&config.display);
-    mpv.crt = settings.crt;
     if let Some(device) = std::env::var(AUDIO_DEVICE_ENV)
         .ok()
         .filter(|device| !device.trim().is_empty())

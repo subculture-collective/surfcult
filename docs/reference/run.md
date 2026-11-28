@@ -201,7 +201,7 @@ The banner shows when a channel change has settled, on the program or on the sta
 3. the program's local start and end (`19:00–19:30`, breaks included), or `BACK AT 06:00` when off the air.
 4. while a program is on, the one after it: `NEXT 19:30` and its title, when it starts within the next three hours.
 
-The player draws it in the Cable Grid design ([paint.md](paint.md#the-banner)): a channel cell with the number and name, an ochre strip with the times over the title and the NEXT line, and a clock cell with the local time it was shown. It gets the CRT pass at `SURFCULT_CRT` and is shown in overlay layer 63, which the player keeps for it. MPV draws overlays after its shaders, so the CRT shader does not touch it. Any command that replaces the screen or stops it removes the banner, so a boundary inside the 5 seconds takes it away early. A restarted MPV has no banner until the tuner's new sequence settles.
+The run loop draws it in the Cable Grid design ([paint.md](paint.md#the-banner)): a channel cell with the number and name, an ochre strip with the times over the title and the NEXT line, and a clock cell with the local time it was shown. It gets the CRT pass at `SURFCULT_CRT` and is shown in overlay layer 63, which the player keeps for it. MPV draws overlays after its shaders, so the CRT shader does not touch it. Any command that replaces the screen or stops it removes the banner, so a boundary inside the 5 seconds takes it away early. A restarted MPV has no banner until the tuner's new sequence settles.
 
 ## The guide
 
@@ -238,7 +238,7 @@ The TV does not depend on the admin. If the settings are wrong, the database can
 
 The menu key opens the Picture menu over the whole screen, in overlay layer 4 (`run::MENU_LAYER`), with the CRT pass at the current level ([paint.md](paint.md#the-menu)). The guide closes, the banner goes, and the watermark hides while it is open. Its one setting is the CRT filter:
 
-- `info` (OK) steps it to the next level, Heavy, Light, Off and round again. The new level applies at once to the menu, the watermark, the guide and the banner (`Player::set_crt`), and is stored in the store's viewer settings (`viewer_settings`, name `crt`), so it outlives a restart. At start a stored level wins over `SURFCULT_CRT`; a stored value that does not parse is logged and ignored.
+- `info` (OK) steps it to the next level, Heavy, Light, Off and round again. The new level applies at once to the menu, the watermark, the guide and the banner, all drawn by the run loop, and is stored in the store's viewer settings (`viewer_settings`, name `crt`), so it outlives a restart. At start a stored level wins over `SURFCULT_CRT`; a stored value that does not parse is logged and ignored.
 - `channel_up` and `channel_down` do nothing, as there is one setting.
 - `menu` and `back` close it. The guide key and a digit close it and then do what they usually do.
 

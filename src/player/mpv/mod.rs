@@ -116,8 +116,6 @@ use super::{
 };
 use crate::config::Display;
 use crate::library::MediaId;
-use crate::overlay::Banner;
-use crate::paint::{self, Crt};
 use banner::BANNER_LAYER;
 use glitch::{Flicker, Glitch, Step};
 use ipc::{IpcError, Session};
@@ -239,8 +237,6 @@ pub struct MpvConfig {
     pub command_timeout: Duration,
     /// How long a new MPV may take to open its socket.
     pub start_timeout: Duration,
-    /// The CRT pass on the banner. It never touches the video.
-    pub crt: Crt,
 }
 
 impl MpvConfig {
@@ -259,7 +255,6 @@ impl MpvConfig {
             glitch_every: DEFAULT_GLITCH_EVERY,
             command_timeout: Duration::from_secs(5),
             start_timeout: Duration::from_secs(10),
-            crt: Crt::default(),
         }
     }
 
@@ -733,22 +728,14 @@ impl Player for MpvPlayer {
         self.with_session(|s| s.overlay_remove(id))
     }
 
-    fn show_banner(&mut self, banner: &Banner) -> Result<(), PlayerError> {
-        let mut overlay = paint::banner::draw(banner);
-        paint::crt::apply(&mut overlay, self.config.crt);
-        let file = self.write_overlay(BANNER_LAYER, &overlay)?;
-        self.with_session(|s| {
-            s.show_banner(&file, overlay.x, overlay.y, overlay.width, overlay.height)
-        })
+    fn show_banner(&mut self, banner: &Overlay) -> Result<(), PlayerError> {
+        check_bitmap(banner)?;
+        let file = self.write_overlay(BANNER_LAYER, banner)?;
+        self.with_session(|s| s.show_banner(&file, banner.x, banner.y, banner.width, banner.height))
     }
 
     fn clear_banner(&mut self) -> Result<(), PlayerError> {
         self.with_session(Session::hide_banner)
-    }
-
-    fn set_crt(&mut self, crt: Crt) -> Result<(), PlayerError> {
-        self.config.crt = crt;
-        Ok(())
     }
 
     fn set_video_area(&mut self, area: VideoArea) -> Result<(), PlayerError> {
@@ -840,6 +827,11 @@ fn check_overlay(id: u8, overlay: &Overlay) -> Result<(), PlayerError> {
             "overlay layer {id} is the banner's"
         )));
     }
+    check_bitmap(overlay)
+}
+
+/// Whether `overlay` holds as many BGRA bytes as its size says.
+fn check_bitmap(overlay: &Overlay) -> Result<(), PlayerError> {
     let expected = u64::from(overlay.width) * u64::from(overlay.height) * 4;
     if overlay.width == 0 || overlay.height == 0 || overlay.bgra.len() as u64 != expected {
         return Err(PlayerError::new(format!(

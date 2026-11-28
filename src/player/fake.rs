@@ -5,8 +5,6 @@ use std::rc::Rc;
 
 use super::{Overlay, Picture, Player, PlayerError, PlayerEvent, Slate, Stream, VideoArea};
 use crate::library::MediaId;
-use crate::overlay::Banner;
-use crate::paint::Crt;
 
 /// A clock that only moves when a test moves it. Clones share the time, so
 /// the test keeps one and gives another to the [`FakePlayer`].
@@ -72,10 +70,10 @@ pub enum Command {
         first_row: u32,
         rows: u32,
     },
-    ShowBanner(Banner),
+    /// The banner; its pixels are not recorded.
+    ShowBanner,
     ClearBanner,
     SetVideoArea(VideoArea),
-    SetCrt(Crt),
     SetPicture(Option<Picture>),
 }
 
@@ -247,8 +245,8 @@ impl Player for FakePlayer {
         self.record(Command::ClearOverlay(id))
     }
 
-    fn show_banner(&mut self, banner: &Banner) -> Result<(), PlayerError> {
-        self.record(Command::ShowBanner(banner.clone()))
+    fn show_banner(&mut self, _banner: &Overlay) -> Result<(), PlayerError> {
+        self.record(Command::ShowBanner)
     }
 
     fn clear_banner(&mut self) -> Result<(), PlayerError> {
@@ -257,10 +255,6 @@ impl Player for FakePlayer {
 
     fn set_video_area(&mut self, area: VideoArea) -> Result<(), PlayerError> {
         self.record(Command::SetVideoArea(area))
-    }
-
-    fn set_crt(&mut self, crt: Crt) -> Result<(), PlayerError> {
-        self.record(Command::SetCrt(crt))
     }
 
     fn set_picture(&mut self, picture: Option<Picture>) -> Result<(), PlayerError> {
@@ -328,15 +322,7 @@ mod tests {
         };
         player.show_overlay(3, &overlay).unwrap();
         player.clear_overlay(3).unwrap();
-        let banner = Banner {
-            number: 3,
-            name: "CARTOONS".into(),
-            title: "Show".into(),
-            times: "19:00–19:30".into(),
-            clock: "19:05".into(),
-            next: "NEXT 19:30 Other".into(),
-        };
-        player.show_banner(&banner).unwrap();
+        player.show_banner(&overlay).unwrap();
         player.clear_banner().unwrap();
         let expected = [
             (1_000, Command::ShowStatic),
@@ -370,7 +356,7 @@ mod tests {
                 },
             ),
             (1_500, Command::ClearOverlay(3)),
-            (1_500, Command::ShowBanner(banner)),
+            (1_500, Command::ShowBanner),
             (1_500, Command::ClearBanner),
         ];
         let issued: Vec<_> = player
