@@ -7,7 +7,8 @@ use serde::de::DeserializeOwned;
 use tower::ServiceExt;
 
 use super::*;
-use crate::library::{MediaId, MediaItem, MediaKind};
+use crate::guide::Window;
+use crate::library::{MediaId, MediaItem, MediaKind, MediaSource, SourceError};
 use crate::store::LibraryEntry;
 
 const EXAMPLE: &str = include_str!("../../config/channels.example.toml");
@@ -202,6 +203,7 @@ fn health_reports_the_schema_the_sync_time_and_each_horizon() {
             now_ms: NOW,
             schema_version: Store::open_in_memory().unwrap().schema_version().unwrap(),
             library_synced_at_ms: Some(42),
+            timezone: Config::parse(EXAMPLE).unwrap().timezone.name().into(),
             channels: vec![
                 ChannelHealth {
                     number: 3,
@@ -517,6 +519,121 @@ fn the_admin_page_and_its_files_need_no_token() {
             response.headers()[header::CONTENT_TYPE],
             content_type,
             "{path}"
+        );
+    }
+}
+
+#[test]
+fn the_admin_files_are_tagged_and_a_browser_with_a_copy_gets_304() {
+    let response = send(app(Some(TOKEN)), get_request("/admin.js"));
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    let tag = response.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
+    // Strong: quoted, with no `W/`.
+    assert!(tag.starts_with('"') && tag.ends_with('"'), "{tag}");
+    let bytes = run(to_bytes(response.into_body(), usize::MAX)).unwrap();
+    assert_eq!(&bytes[..], include_bytes!("../../assets/web/admin.js"));
+    // Each file has its own.
+    let other = send(app(None), get_request("/admin.css"));
+    assert_ne!(other.headers()[header::ETAG], tag.as_str());
+
+    let asking = |named: &str| {
+        let request = Request::get("/admin.js")
+            .header(header::IF_NONE_MATCH, named)
+            .body(Body::empty())
+            .unwrap();
+        // A new router, as after a restart: the same bytes keep their tag.
+        send(app(Some(TOKEN)), request)
+    };
+    for named in [
+        tag.clone(),
+        format!("W/{tag}"),
+        format!("\"old\", {tag}"),
+        "*".to_string(),
+    ] {
+        let response = asking(&named);
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{named}");
+        assert_eq!(response.headers()[header::ETAG], tag.as_str());
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+        let bytes = run(to_bytes(response.into_body(), usize::MAX)).unwrap();
+        assert!(bytes.is_empty(), "{named}");
+    }
+    let response = asking("\"0000000000000000\"");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// The store as a media source that notes each item it is asked for.
+struct Counted<'a> {
+    store: &'a Store,
+    resolved: std::cell::RefCell<Vec<String>>,
+}
+
+impl MediaSource for Counted<'_> {
+    fn list_items(&self) -> Result<Vec<MediaItem>, SourceError> {
+        self.store.list_items()
+    }
+
+    fn resolve(&self, id: &MediaId) -> Result<MediaItem, SourceError> {
+        self.resolved.borrow_mut().push(id.as_str().to_string());
+        self.store.resolve(id)
+    }
+
+    fn list_collections(&self) -> Result<Vec<crate::library::Collection>, SourceError> {
+        self.store.list_collections()
+    }
+}
+
+#[test]
+fn the_guide_reads_each_item_once_however_often_it_is_on() {
+    let mut store = Store::open_in_memory().unwrap();
+    let entries =
+        [("film", MediaKind::Movie), ("show", MediaKind::Episode)].map(|(id, kind)| LibraryEntry {
+            item: MediaItem::new(id, id, kind, 60_000),
+            path: None,
+        });
+    store.replace_library(&entries, &[], 42).unwrap();
+    for channel in [3, 4] {
+        let events: Vec<Event> = ["show", "film", "show", "gone", "gone"]
+            .iter()
+            .zip(0i64..)
+            .map(|(id, i)| {
+                let start = NOW + i * 60_000;
+                event(start, start + 60_000, id, EventKind::Program)
+            })
+            .collect();
+        store.write_events(channel, &events).unwrap();
+    }
+    let media = Counted {
+        store: &store,
+        resolved: Default::default(),
+    };
+
+    let rows = web::titled_rows(
+        &store,
+        &media,
+        &Config::parse(EXAMPLE).unwrap(),
+        Window::starting_at(NOW),
+    )
+    .unwrap();
+
+    let mut resolved = media.resolved.into_inner();
+    resolved.sort();
+    // An item the library no longer has is asked for once too.
+    assert_eq!(resolved, ["film", "gone", "show"]);
+    for (channel, cells) in rows.iter().filter(|(n, _)| [3, 4].contains(n)) {
+        let seen: Vec<(&str, bool)> = cells.iter().map(|c| (c.title.as_str(), c.movie)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("show", false),
+                ("film", true),
+                ("show", false),
+                ("UNKNOWN PROGRAM", false),
+                ("UNKNOWN PROGRAM", false),
+            ],
+            "channel {channel}"
         );
     }
 }

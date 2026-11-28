@@ -330,6 +330,8 @@ struct HealthBody {
     now_ms: i64,
     schema_version: u32,
     library_synced_at_ms: Option<i64>,
+    /// The TV's time zone, as in `/guide`.
+    timezone: String,
     channels: Vec<ChannelHealth>,
 }
 
@@ -344,7 +346,9 @@ struct ChannelHealth {
 /// its schema is not the version this build expects.
 async fn health(State(state): State<AppState>) -> Result<Json<HealthBody>, ApiError> {
     let now_ms = (state.now)();
-    let numbers: Vec<u32> = state.config().channels.iter().map(|c| c.number).collect();
+    let config = state.config();
+    let timezone = config.timezone.name().to_string();
+    let numbers: Vec<u32> = config.channels.iter().map(|c| c.number).collect();
     read_store(&state, move |store| {
         let schema_version = store.schema_version()?;
         let supported = Store::supported_schema_version();
@@ -367,6 +371,7 @@ async fn health(State(state): State<AppState>) -> Result<Json<HealthBody>, ApiEr
             now_ms,
             schema_version,
             library_synced_at_ms: store.library_synced_at_ms()?,
+            timezone,
             channels,
         }))
     })

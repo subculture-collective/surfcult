@@ -76,10 +76,11 @@ The guide as XMLTV (`application/xml`), for external guide clients. It lists eve
 
 ```json
 {"status": "ok", "now_ms": 1000000, "schema_version": 3, "library_synced_at_ms": 42,
+ "timezone": "America/Chicago",
  "channels": [{"number": 3, "scheduled_until_ms": 605800000}]}
 ```
 
-`library_synced_at_ms` is when the last sync finished, including one that found the library unchanged and did not rewrite the cache; it is `null` before the first sync. `scheduled_until_ms` is when the channel's last stored event ends, `null` if it has none; a value close to `now_ms` means the schedule is running out. If the database cannot be read, or its schema version is not the one this build expects (for example before the writer has run a new build's migrations), the answer is `503`.
+`library_synced_at_ms` is when the last sync finished, including one that found the library unchanged and did not rewrite the cache; it is `null` before the first sync. `timezone` is the TV's, as in `/guide`. `scheduled_until_ms` is when the channel's last stored event ends, `null` if it has none; a value close to `now_ms` means the schedule is running out. If the database cannot be read, or its schema version is not the one this build expects (for example before the writer has run a new build's migrations), the answer is `503`.
 
 ## Controlling the TV
 
@@ -137,12 +138,12 @@ The body is `settings` as above. The server reads `channels.toml`, changes that 
 
 ## The web admin
 
-`GET /` is the web admin: one page in the Cable Grid design ([cable-grid.md](../design/cable-grid.md#web-admin)), with its script, stylesheet, fonts and mark compiled into the binary (`assets/web/`, `assets/fonts/`, `assets/brand/`) and served at `/admin.js`, `/admin.css`, `/fonts/archivo-narrow-bold.ttf`, `/fonts/vcr-osd-mono.ttf`, `/mark.svg` and `/favicon.svg` with `Cache-Control: no-cache`. It draws everything in the browser from the reads above:
+`GET /` is the web admin: one page in the Cable Grid design ([cable-grid.md](../design/cable-grid.md#web-admin)), with its script, stylesheet, fonts and mark compiled into the binary (`assets/web/`, `assets/fonts/`, `assets/brand/`) and served at `/admin.js`, `/admin.css`, `/fonts/archivo-narrow-bold.ttf`, `/fonts/vcr-osd-mono.ttf`, `/mark.svg` and `/favicon.svg` with `Cache-Control: no-cache` and a strong `ETag`, a hash of the file's bytes. The browser asks about each file again, so it picks up a new build, and a request whose `If-None-Match` names the tag gets `304` with no body. Nothing is compressed: the files are small and, after the first load, mostly answered with `304`. It draws everything in the browser from the reads above:
 
 - **Guide** (`#guide`): every channel's next three hours from the current half hour, from `/guide`, with the program on now outlined in yellow and a line at the current time. At phone width (720 px or less) it becomes an "On now" list: each channel's program on now, a progress bar and what is next.
 - **Channels** (`#channels`): each channel's number, name and mode from `/channels`, its program on now with progress, and the next one.
 - **System** (`#system`): `/health` as the status, how long ago the library synced, the schema version and the time zone, and each channel's schedule end, flagged when it runs out within a day or is empty.
 
-Times are in the TV's time zone. The page reads again every 30 seconds. When a read answers `401`, the page asks for the token and keeps it in the browser's local storage, sending it as `Authorization: Bearer` with every read.
+Times are in the TV's time zone. The page reads again every 30 seconds while it is visible, and at once when it comes back into view; a hidden page does not poll. It redraws only when a read would look different: the server's time counts to the minute, plus the moment a program starts or ends. A redraw keeps the keyboard focus on the same button or link. When a read answers `401`, the page asks for the token and keeps it in the browser's local storage, sending it as `Authorization: Bearer` with every read.
 
-When `/tv` says the TV can be controlled, the page adds a Tune button to each channel on the Channels view and in the On now list, marks the channel on the TV, and shows the CRT filter's three levels on the System view. After a request it says what it asked for and reads the page again. The Channels view also gets an Edit button per channel, which opens a form at `#edit-<number>` for the settings above. The form leaves out the source and order of a `blocks` or `weighted` channel. Saving sends `PUT /channels/{number}` and returns to the Channels view; a refusal shows its reason over the Save button. The page does not refresh while the form is open.
+When `/tv` says the TV can be controlled, the page adds a Tune button to each channel on the Channels view and in the On now list, marks the channel on the TV, and shows the CRT filter's three levels on the System view. On a press the page shows the new channel or filter at once and says what it asked for, then reads `/tv` until the TV says the same, up to six times over about three seconds. If the TV refuses the request or never says so, the page goes back to what `/tv` says and says that it did not change. The Channels view also gets an Edit button per channel, which opens a form at `#edit-<number>` for the settings above. The form leaves out the source and order of a `blocks` or `weighted` channel. Saving sends `PUT /channels/{number}` and returns to the Channels view; a refusal shows its reason over the Save button. The page does not refresh while the form is open.
