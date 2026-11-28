@@ -105,7 +105,7 @@ impl Player for TestPlayer {
     fn clear_overlay(&mut self, id: u8) -> Result<(), PlayerError> {
         self.fake.clear_overlay(id)
     }
-    fn show_banner(&mut self, banner: &Banner) -> Result<(), PlayerError> {
+    fn show_banner(&mut self, banner: &Overlay) -> Result<(), PlayerError> {
         self.fake.show_banner(banner)
     }
     fn clear_banner(&mut self) -> Result<(), PlayerError> {
@@ -113,9 +113,6 @@ impl Player for TestPlayer {
     }
     fn set_video_area(&mut self, area: VideoArea) -> Result<(), PlayerError> {
         self.fake.set_video_area(area)
-    }
-    fn set_crt(&mut self, crt: Crt) -> Result<(), PlayerError> {
-        self.fake.set_crt(crt)
     }
     fn set_picture(&mut self, picture: Option<Picture>) -> Result<(), PlayerError> {
         self.fake.set_picture(picture)
@@ -454,13 +451,20 @@ fn hour_everywhere(rig: &mut Rig) {
     }
 }
 
-fn banners(commands: &[Command]) -> Vec<Banner> {
-    commands
+/// The banners `commands` showed. The player gets only pixels, so what a
+/// banner said comes from the TV, which keeps the last one; `commands` may
+/// show one at most.
+fn banners(rig: &Rig, commands: &[Command]) -> Vec<Banner> {
+    let shown = commands
         .iter()
-        .filter_map(|c| match c {
-            Command::ShowBanner(b) => Some(b.clone()),
-            _ => None,
-        })
+        .filter(|c| **c == Command::ShowBanner)
+        .count();
+    assert!(shown <= 1, "{commands:?}");
+    rig.tv
+        .banner_shown()
+        .cloned()
+        .into_iter()
+        .take(shown)
         .collect()
 }
 
@@ -538,19 +542,23 @@ fn a_tune_shows_static_a_tune_in_clip_the_program_at_its_live_position_and_the_b
         [
             Command::PlayClip(tune_in),
             queue("show", at_clip_end),
-            Command::ShowBanner(Banner {
-                number: 3,
-                name: "THREE".into(),
-                title: "The Show".into(),
-                times: format!(
-                    "{}–{}",
-                    clock(T - 10 * MIN, Tz::UTC),
-                    clock(T + 50 * MIN, Tz::UTC)
-                ),
-                clock: clock(T + 500 + TUNE_IN_MS, Tz::UTC),
-                next: format!("NEXT {} The Show", clock(T + 50 * MIN, Tz::UTC)),
-            }),
+            Command::ShowBanner,
         ]
+    );
+    assert_eq!(
+        rig.tv.banner_shown(),
+        Some(&Banner {
+            number: 3,
+            name: "THREE".into(),
+            title: "The Show".into(),
+            times: format!(
+                "{}–{}",
+                clock(T - 10 * MIN, Tz::UTC),
+                clock(T + 50 * MIN, Tz::UTC)
+            ),
+            clock: clock(T + 500 + TUNE_IN_MS, Tz::UTC),
+            next: format!("NEXT {} The Show", clock(T + 50 * MIN, Tz::UTC)),
+        })
     );
     assert_eq!(
         rig.history(3),
@@ -571,7 +579,7 @@ fn the_banner_clears_after_its_timeout_and_ok_shows_it_again() {
     assert_eq!(rig.take(), [Command::ClearBanner]);
     rig.press(Key::Banner, shown + 20_000);
     let again = rig.take();
-    assert_eq!(banners(&again).len(), 1);
+    assert_eq!(banners(&rig, &again).len(), 1);
     rig.step(shown + 25_000);
     assert_eq!(rig.take(), [Command::ClearBanner]);
 }
@@ -758,7 +766,7 @@ fn a_tune_into_a_gap_shows_the_card_with_off_the_air_and_follows_on() {
     rig.step(T + 500);
     let commands = rig.take();
     assert_eq!(
-        banners(&commands),
+        banners(&rig, &commands),
         [Banner {
             number: 3,
             name: "THREE".into(),
@@ -832,7 +840,7 @@ fn a_tune_the_player_refuses_shows_the_card_and_tries_the_program_without_a_clip
             Command::ShowStandby,
         ]
     );
-    assert_eq!(banners(&commands).len(), 1);
+    assert_eq!(banners(&rig, &commands).len(), 1);
     rig.press(Key::Next, T + 10_000);
     assert_eq!(rig.tv.channel(), Some(5));
 }
@@ -847,7 +855,7 @@ fn a_restarted_player_tunes_again_and_shows_the_banner_again() {
     rig.step(T + MIN);
     assert_eq!(rig.commands()[0], Command::ShowStatic);
     let live = rig.go_live(T + MIN);
-    assert_eq!(banners(&live).len(), 1);
+    assert_eq!(banners(&rig, &live).len(), 1);
 }
 
 #[test]
@@ -868,7 +876,7 @@ fn startup_skips_a_channel_whose_source_cannot_be_resolved() {
     rig.step(T + MIN + 500);
     let five = rig.take();
     assert_eq!(five[1], Command::ShowStandby, "{five:?}");
-    assert_eq!(banners(&five)[0].title, "NO SCHEDULE");
+    assert_eq!(banners(&rig, &five)[0].title, "NO SCHEDULE");
     rig.press(Key::Next, T + 2 * MIN);
     let seven = rig.go_live(T + 2 * MIN);
     assert!(
@@ -1464,17 +1472,15 @@ fn the_menu_key_opens_the_picture_menu_and_ok_steps_the_crt_filter() {
     // The rig starts at Off (its settings): OK goes on to Heavy.
     rig.press(Key::Banner, T + 11_000);
     let commands = rig.take();
-    assert!(
-        commands.contains(&Command::SetCrt(Crt::Heavy)),
-        "{commands:?}"
-    );
+    assert_eq!(rig.tv.crt(), Crt::Heavy);
     assert_eq!(menu_shown(&commands), 1, "drawn again with the new level");
     assert_eq!(
         rig.store.viewer_setting("crt").unwrap().as_deref(),
         Some("heavy")
     );
     rig.press(Key::Banner, T + 12_000);
-    assert!(rig.take().contains(&Command::SetCrt(Crt::Light)));
+    rig.take();
+    assert_eq!(rig.tv.crt(), Crt::Light);
     assert_eq!(
         rig.store.viewer_setting("crt").unwrap().as_deref(),
         Some("light")
@@ -1495,7 +1501,7 @@ fn a_stored_crt_filter_wins_over_the_default_at_start() {
     let mut rig = Rig::new();
     rig.store.set_viewer_setting("crt", "light").unwrap();
     rig.start();
-    assert!(rig.take().contains(&Command::SetCrt(Crt::Light)));
+    assert_eq!(rig.tv.crt(), Crt::Light);
 }
 
 #[test]
@@ -1575,7 +1581,6 @@ fn the_web_admin_tunes_known_channels_and_sets_the_crt_filter() {
     rig.tv
         .admin(AdminCommand::SetCrt(Crt::Light), T + 12_000, &mut rig.store);
     assert_eq!(rig.tv.crt(), Crt::Light);
-    assert!(rig.take().contains(&Command::SetCrt(Crt::Light)));
     assert_eq!(
         rig.store.viewer_setting("crt").unwrap().as_deref(),
         Some("light")

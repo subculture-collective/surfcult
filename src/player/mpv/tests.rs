@@ -1201,9 +1201,6 @@ mod real {
     fn headless(runtime_dir: &Path) -> MpvConfig {
         MpvConfig {
             output_args: vec!["--vo=null".into(), "--ao=null".into()],
-            // The pass is tested in `paint`; in a debug build it is slow enough
-            // to upset the timing these tests check.
-            crt: crate::paint::Crt::Off,
             ..MpvConfig::new(runtime_dir)
         }
     }
@@ -1393,13 +1390,12 @@ mod real {
             )
             .unwrap();
         player.queue_clip(&clip).unwrap();
-        let banner = Banner {
-            number: 3,
-            name: "CAR{TOONS}".into(),
-            title: "The Show".into(),
-            times: "19:00–19:30".into(),
-            clock: "19:05".into(),
-            next: "NEXT 19:30 Other".into(),
+        let banner = Overlay {
+            x: 80,
+            y: 802,
+            width: 4,
+            height: 2,
+            bgra: vec![255; 32],
         };
         player.show_banner(&banner).unwrap();
         let events = wait_for(&mut player, 15, |e| *e == PlayerEvent::ClipEnded);

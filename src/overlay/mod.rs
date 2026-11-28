@@ -4,10 +4,9 @@
 //! [`banner`] reads the channel's schedule and the library from the
 //! [`Store`] and returns a [`Banner`]: the channel's number and name, the
 //! program on now with its local start and end time, or `OFF THE AIR` and
-//! `NO SCHEDULE` when nothing is. How it is drawn is the player's business
-//! ([`Player::show_banner`](crate::player::Player::show_banner));
-//! [`MpvPlayer`](crate::player::MpvPlayer) draws it in the Cable Grid design
-//! with [`paint::banner`](crate::paint::banner).
+//! `NO SCHEDULE` when nothing is. The run loop draws it in the Cable Grid
+//! design with [`paint::banner`](crate::paint::banner) and hands the bitmap
+//! to [`Player::show_banner`](crate::player::Player::show_banner).
 
 use chrono::{TimeZone, Timelike};
 
@@ -22,7 +21,7 @@ use crate::timeline::{Lookup, lookup};
 /// otherwise.
 pub const DEFAULT_BANNER_MS: i64 = 5_000;
 
-/// What the banner says. The player draws it; every field is plain text.
+/// What the banner says. The run loop draws it; every field is plain text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Banner {
     pub number: u32,

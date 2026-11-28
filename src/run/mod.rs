@@ -186,6 +186,8 @@ pub struct Tv<P, I> {
     channel: Option<u32>,
     banner_pending: bool,
     banner_until_ms: Option<i64>,
+    /// What the banner said the last time it was shown.
+    banner_shown: Option<overlay::Banner>,
     /// The channel number being typed: its value, its digits and when it
     /// is tuned if no digit follows.
     entry: Option<(u32, usize, i64)>,
@@ -276,6 +278,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             channel: None,
             banner_pending: false,
             banner_until_ms: None,
+            banner_shown: None,
             entry: None,
             guide: None,
             menu: None,
@@ -505,6 +508,11 @@ impl<P: Player, I: Input> Tv<P, I> {
     /// The channel tuned last.
     pub fn channel(&self) -> Option<u32> {
         self.channel
+    }
+
+    /// What the banner said the last time it was shown, if it was.
+    pub fn banner_shown(&self) -> Option<&overlay::Banner> {
+        self.banner_shown.as_ref()
     }
 
     /// The CRT filter in use.
@@ -740,9 +748,11 @@ impl<P: Player, I: Input> Tv<P, I> {
             self.banner_pending = false;
             if let Some(channel) = self.channel.and_then(|n| self.channel_config(n)) {
                 let banner = overlay::banner(channel, store, now_ms, self.config.timezone);
-                match self.tuner.player_mut().show_banner(&banner) {
+                let bitmap = paint::finish(paint::banner::canvas(&banner), self.settings.crt);
+                match self.tuner.player_mut().show_banner(&bitmap) {
                     Ok(()) => {
-                        self.banner_until_ms = Some(now_ms.saturating_add(self.settings.banner_ms))
+                        self.banner_until_ms = Some(now_ms.saturating_add(self.settings.banner_ms));
+                        self.banner_shown = Some(banner);
                     }
                     Err(e) => eprintln!("surfcult: cannot show the banner: {e}"),
                 }
@@ -769,14 +779,11 @@ impl<P: Player, I: Input> Tv<P, I> {
         }
     }
 
-    /// Uses `crt` for everything drawn from now on: the watermark, the guide
-    /// and the menu here, and the banner in the player.
+    /// Uses `crt` for everything drawn from now on: the banner, the
+    /// watermark, the guide and the menu.
     fn apply_crt(&mut self, crt: Crt) {
         self.settings.crt = crt;
         self.watermark_bitmaps.clear();
-        if let Err(e) = self.tuner.player_mut().set_crt(crt) {
-            eprintln!("surfcult: cannot set the banner's CRT filter: {e}");
-        }
     }
 
     /// The viewer chose `crt`, in the menu or the web admin: use it, store

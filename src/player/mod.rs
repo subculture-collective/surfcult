@@ -25,10 +25,10 @@
 //! - [`Player::show_overlay`] draws a bitmap over whatever is on screen, in one
 //!   of 64 numbered layers, and [`Player::clear_overlay`] removes it. Overlays
 //!   stay up when the item on screen changes.
-//! - [`Player::show_banner`] shows the channel banner, text drawn over the
-//!   picture, and [`Player::clear_banner`] removes it. Unlike an overlay, the
+//! - [`Player::show_banner`] shows the channel banner, a bitmap the caller
+//!   drew, and [`Player::clear_banner`] removes it. Unlike an overlay, the
 //!   banner goes when a command replaces what is on screen or stops it;
-//!   queueing an item leaves it up.
+//!   queueing an item leaves it up. The player draws nothing itself.
 //!
 //! # Events
 //!
@@ -57,8 +57,6 @@ use std::path::Path;
 
 pub use crate::config::Picture;
 use crate::library::MediaId;
-use crate::overlay::Banner;
-use crate::paint::Crt;
 
 pub use fake::{Command, FakePlayer, Issued, VirtualClock};
 pub use filter::{DEFAULT_GLITCH_EVERY, DEFAULT_STANDBY_FILTERS, Filter, standby_filters};
@@ -259,17 +257,13 @@ pub trait Player {
     /// error.
     fn clear_overlay(&mut self, id: u8) -> Result<(), PlayerError>;
 
-    /// Shows `banner` over the picture, replacing a banner already shown.
-    /// Any command that replaces what is on screen or stops it removes the
-    /// banner; queueing does not.
-    fn show_banner(&mut self, banner: &Banner) -> Result<(), PlayerError>;
+    /// Shows the bitmap `banner` over the picture as the banner, replacing a
+    /// banner already shown. Any command that replaces what is on screen or
+    /// stops it removes the banner; queueing does not.
+    fn show_banner(&mut self, banner: &Overlay) -> Result<(), PlayerError>;
 
     /// Removes the banner. Clearing when none shows is not an error.
     fn clear_banner(&mut self) -> Result<(), PlayerError>;
-
-    /// Sets the CRT pass on what the player draws itself, the banner, from
-    /// the next time it is shown.
-    fn set_crt(&mut self, crt: Crt) -> Result<(), PlayerError>;
 
     /// Draws the video in `area` from now on, whatever plays. A restart
     /// puts it back to [`VideoArea::Full`].
