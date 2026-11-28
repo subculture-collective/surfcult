@@ -66,6 +66,28 @@ enum Listed {
     },
 }
 
+/// The name and directory of each pool of a [`ClipLibrary`], in order.
+#[derive(Debug, Clone)]
+pub struct PoolDirs(Vec<(String, PathBuf)>);
+
+impl PoolDirs {
+    /// Reads every directory: the files in clip order, with their modified
+    /// times and sizes, and the entries skipped before probing. This is the
+    /// part of a rescan that waits on the filesystem.
+    pub fn list(&self) -> Listing {
+        Listing(
+            self.0
+                .iter()
+                .map(|(name, dir)| (name.clone(), list_pool(name, dir)))
+                .collect(),
+        )
+    }
+}
+
+/// What [`PoolDirs::list`] found, for [`ClipLibrary::relist`].
+#[derive(Debug, Clone)]
+pub struct Listing(Vec<(String, Vec<Listed>)>);
+
 /// How files get probed.
 enum Probing {
     /// In the caller's thread, during [`ClipLibrary::rescan`].
@@ -158,12 +180,40 @@ impl ClipLibrary {
     /// disappear. A file whose modified time and size are unchanged keeps its
     /// earlier duration and is not probed again. Returns how many files were
     /// queued for a background probe; inline probing queues none.
+    ///
+    /// This is [`dirs`](Self::dirs), [`PoolDirs::list`] and
+    /// [`relist`](Self::relist) in one call, on the calling thread.
     pub fn rescan(&mut self) -> usize {
-        let listings: Vec<Vec<Listed>> = self
-            .pools
-            .iter()
-            .map(|pool| list_pool(pool.name(), pool.dir()))
-            .collect();
+        let listing = self.dirs().list();
+        self.relist(listing)
+    }
+
+    /// The pool directories, to list on another thread with
+    /// [`PoolDirs::list`], so the caller does not wait on the filesystem.
+    pub fn dirs(&self) -> PoolDirs {
+        PoolDirs(
+            self.pools
+                .iter()
+                .map(|pool| (pool.name().to_string(), pool.dir().to_path_buf()))
+                .collect(),
+        )
+    }
+
+    /// Takes a listing of [`dirs`](Self::dirs) as [`rescan`](Self::rescan)
+    /// would after reading the directories itself. Reads no directory; with
+    /// background probing it reads no file either. A listing of other pools
+    /// than this library's is ignored and queues nothing.
+    pub fn relist(&mut self, listing: Listing) -> usize {
+        let same_pools = listing.0.len() == self.pools.len()
+            && listing
+                .0
+                .iter()
+                .zip(&self.pools)
+                .all(|((name, _), pool)| name == pool.name());
+        if !same_pools {
+            return 0;
+        }
+        let listings: Vec<Vec<Listed>> = listing.0.into_iter().map(|(_, l)| l).collect();
 
         let mut old = std::mem::take(&mut self.cache);
         let mut queued = 0;

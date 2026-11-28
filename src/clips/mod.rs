@@ -17,7 +17,9 @@
 //!
 //! [`ClipLibrary::rescan`] picks up added and removed files. Durations are
 //! cached by path, modified time and size, so a rescan only probes files that
-//! are new or changed.
+//! are new or changed. A rescan can be split so the directory reads happen on
+//! another thread: [`PoolDirs::list`] reads the directories of
+//! [`ClipLibrary::dirs`], and [`ClipLibrary::relist`] takes what it found.
 //!
 //! [`ClipLibrary::start`] does not probe in the caller's thread: it takes
 //! durations from stored [`ProbeRecord`]s and probes the other files on
@@ -31,7 +33,7 @@ mod library;
 mod pool;
 mod probe;
 
-pub use library::{ClipLibrary, ProbeChanges, ProbeRecord, Probed, Stamp};
+pub use library::{ClipLibrary, Listing, PoolDirs, ProbeChanges, ProbeRecord, Probed, Stamp};
 pub use pool::{Clip, Issue, IssueKind, PathRefused, Pool};
 pub use probe::{FfprobeProber, ProbeError, Prober};
 

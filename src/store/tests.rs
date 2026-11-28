@@ -1114,3 +1114,56 @@ fn clip_probes_are_stored_replaced_and_removed() {
         .unwrap();
     assert_eq!(store.clip_probes().unwrap(), [a2]);
 }
+
+#[test]
+fn a_deferring_store_queues_small_writes_while_another_connection_writes() {
+    let db = TempDb::new();
+    let other = Store::open(db.path()).unwrap();
+    let mut store = Store::open(db.path()).unwrap();
+    store.defer_busy_writes().unwrap();
+    let show = MediaId::new("show");
+
+    other.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    store.record_playback(3, &show, 1_000, "played").unwrap();
+    store.set_viewer_setting("crt", "light").unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(store.deferred_writes(), 2);
+    assert_eq!(store.playback_history(3, 10).unwrap(), []);
+    // Still locked: the flush leaves the queue as it was.
+    store.flush_deferred().unwrap();
+    assert_eq!(store.deferred_writes(), 2);
+
+    other.conn.execute_batch("COMMIT").unwrap();
+    // With the queue not empty, a new write waits its turn behind it.
+    store.record_playback(3, &show, 2_000, "failed").unwrap();
+    assert_eq!(store.deferred_writes(), 3);
+    store.flush_deferred().unwrap();
+    assert_eq!(store.deferred_writes(), 0);
+    let starts: Vec<i64> = store
+        .playback_history(3, 10)
+        .unwrap()
+        .iter()
+        .map(|r| r.started_at_ms)
+        .collect();
+    assert_eq!(starts, [2_000, 1_000]);
+    assert_eq!(
+        store.viewer_setting("crt").unwrap().as_deref(),
+        Some("light")
+    );
+}
+
+#[test]
+fn a_store_that_does_not_defer_reports_a_lock_it_could_not_get() {
+    let db = TempDb::new();
+    let other = Store::open(db.path()).unwrap();
+    let mut store = Store::open(db.path()).unwrap();
+    store.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+    other.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(
+        store
+            .record_playback(3, &MediaId::new("show"), 1_000, "played")
+            .is_err()
+    );
+    assert_eq!(store.deferred_writes(), 0);
+}

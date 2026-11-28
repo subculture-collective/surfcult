@@ -22,6 +22,18 @@
 //!
 //! Times are Unix epoch milliseconds (`i64`), as in [`crate::timeline`].
 //!
+//! # Two writers
+//!
+//! `surfcult run` opens two writable connections: the run loop's and the
+//! schedule worker's (see `src/run/upkeep.rs`). WAL lets them read at any
+//! time, but only one writes at once, and the worker's library write holds
+//! the lock for seconds. So the loop's store [defers](Store::defer_busy_writes)
+//! its small writes instead of waiting: a history row, a substitution or a
+//! viewer setting that cannot have the lock within 10 ms is queued in memory
+//! and written by a later [`Store::flush_deferred`], in order. A transaction
+//! that reads before it writes begins `IMMEDIATE`, so another writer's commit
+//! between its read and its write cannot fail it.
+//!
 //! # Migrations
 //!
 //! The schema lives in numbered SQL files in `migrations/`, compiled into the
@@ -37,10 +49,11 @@ mod migrate;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
 use crate::clips::{ProbeChanges, ProbeRecord, Stamp};
 use crate::library::MediaId;
@@ -68,6 +81,10 @@ const CLIPS_BETWEEN: &str = "SELECT start_ms, media_id FROM events
 
 /// How long a call waits for another connection's lock before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a write of a store that [defers](Store::defer_busy_writes) waits
+/// for the lock before it is queued.
+const DEFERRING_BUSY_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// One row of playback history.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +115,83 @@ pub struct Substitution {
 /// Reads take `&self`; anything that writes takes `&mut self`.
 pub struct Store {
     conn: Connection,
+    /// The small writes waiting for the lock, oldest first, when the store
+    /// [defers](Store::defer_busy_writes) them; `None` when it waits instead.
+    deferred: Option<VecDeque<SmallWrite>>,
+}
+
+/// A one-row write the run loop makes, kept until it can be written.
+#[derive(Debug, Clone)]
+enum SmallWrite {
+    Playback {
+        channel: u32,
+        media_id: MediaId,
+        started_at_ms: i64,
+        outcome: String,
+    },
+    Substitution {
+        substitution: Substitution,
+        recorded_at_ms: i64,
+    },
+    ViewerSetting {
+        name: String,
+        value: String,
+    },
+}
+
+impl SmallWrite {
+    fn action(&self) -> &'static str {
+        match self {
+            Self::Playback { .. } => "recording playback",
+            Self::Substitution { .. } => "recording a substitution",
+            Self::ViewerSetting { .. } => "writing a viewer setting",
+        }
+    }
+
+    fn execute(&self, conn: &Connection) -> rusqlite::Result<()> {
+        match self {
+            Self::Playback {
+                channel,
+                media_id,
+                started_at_ms,
+                outcome,
+            } => conn.execute(
+                "INSERT INTO playback_history (channel, media_id, started_at_ms, outcome)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![channel, media_id.as_str(), started_at_ms, outcome],
+            ),
+            Self::Substitution {
+                substitution,
+                recorded_at_ms,
+            } => conn.execute(
+                "INSERT INTO substitutions
+                   (channel, media_id, scheduled_ms, replacement_id, recorded_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    substitution.channel,
+                    substitution.media_id.as_str(),
+                    substitution.scheduled_ms,
+                    substitution.replacement.as_ref().map(MediaId::as_str),
+                    recorded_at_ms
+                ],
+            ),
+            Self::ViewerSetting { name, value } => conn.execute(
+                "INSERT INTO viewer_settings (name, value) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                params![name, value],
+            ),
+        }
+        .map(|_| ())
+    }
+}
+
+/// Whether `error` means another connection holds the lock.
+fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(e.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
 }
 
 impl Store {
@@ -118,7 +212,10 @@ impl Store {
             .map_err(StoreError::database("opening the database"))?;
         conn.busy_timeout(BUSY_TIMEOUT)
             .map_err(StoreError::database("configuring the database"))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            deferred: None,
+        })
     }
 
     /// An empty database that lives in memory. For tests.
@@ -145,7 +242,98 @@ impl Store {
                 .map_err(StoreError::database(action))?;
         }
         migrate::run(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            deferred: None,
+        })
+    }
+
+    /// Makes [`record_playback`](Self::record_playback),
+    /// [`record_substitution`](Self::record_substitution) and
+    /// [`set_viewer_setting`](Self::set_viewer_setting) wait at most 10 ms for
+    /// another connection's lock. A write that does not get it, and every
+    /// one after it until the queue is empty, is queued and reported as done;
+    /// [`flush_deferred`](Self::flush_deferred) writes the queue. Reads do
+    /// not see a queued write until then.
+    ///
+    /// This connection also stops checkpointing the WAL file after its
+    /// commits, which could copy the other writer's whole library write into
+    /// the database file in this caller's time; the other connection's
+    /// commits still checkpoint.
+    ///
+    /// The run loop's store does this, so the schedule worker's long writes
+    /// never hold it up. Other callers wait as usual.
+    pub fn defer_busy_writes(&mut self) -> Result<(), StoreError> {
+        let action = "configuring the database";
+        self.conn
+            .busy_timeout(DEFERRING_BUSY_TIMEOUT)
+            .map_err(StoreError::database(action))?;
+        self.conn
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .map_err(StoreError::database(action))?;
+        self.deferred.get_or_insert_with(VecDeque::new);
+        Ok(())
+    }
+
+    /// Writes the queued small writes, oldest first, without waiting for
+    /// the lock: while another connection holds it, the rest stay queued.
+    /// A write that fails for another reason is dropped and its error
+    /// returned; the ones after it wait for the next call.
+    pub fn flush_deferred(&mut self) -> Result<(), StoreError> {
+        let Some(queue) = self.deferred.as_mut() else {
+            return Ok(());
+        };
+        if queue.is_empty() {
+            return Ok(());
+        }
+        let action = "configuring the database";
+        self.conn
+            .busy_timeout(Duration::ZERO)
+            .map_err(StoreError::database(action))?;
+        let mut result = Ok(());
+        while let Some(write) = queue.front() {
+            match write.execute(&self.conn) {
+                Ok(()) => {
+                    queue.pop_front();
+                }
+                Err(e) if is_busy(&e) => break,
+                Err(e) => {
+                    result = Err(StoreError::database(write.action())(e));
+                    queue.pop_front();
+                    break;
+                }
+            }
+        }
+        self.conn
+            .busy_timeout(DEFERRING_BUSY_TIMEOUT)
+            .map_err(StoreError::database(action))?;
+        result
+    }
+
+    /// How many small writes wait for [`flush_deferred`](Self::flush_deferred).
+    pub fn deferred_writes(&self) -> usize {
+        self.deferred.as_ref().map_or(0, VecDeque::len)
+    }
+
+    /// Makes `write` now, or queues it when this store defers and the lock is
+    /// taken or older writes still wait.
+    fn small_write(&mut self, write: SmallWrite) -> Result<(), StoreError> {
+        if let Some(queue) = self.deferred.as_mut()
+            && !queue.is_empty()
+        {
+            queue.push_back(write);
+            return Ok(());
+        }
+        match write.execute(&self.conn) {
+            Ok(()) => Ok(()),
+            Err(e) if is_busy(&e) && self.deferred.is_some() => {
+                if let Some(queue) = self.deferred.as_mut() {
+                    queue.push_back(write);
+                }
+                Ok(())
+            }
+            Err(e) => Err(StoreError::database(write.action())(e)),
+        }
     }
 
     /// Adds events for `channel`. All of them are written or none are. An
@@ -369,14 +557,12 @@ impl Store {
         started_at_ms: i64,
         outcome: &str,
     ) -> Result<(), StoreError> {
-        self.conn
-            .execute(
-                "INSERT INTO playback_history (channel, media_id, started_at_ms, outcome)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![channel, media_id.as_str(), started_at_ms, outcome],
-            )
-            .map_err(StoreError::database("recording playback"))?;
-        Ok(())
+        self.small_write(SmallWrite::Playback {
+            channel,
+            media_id: media_id.clone(),
+            started_at_ms,
+            outcome: outcome.to_string(),
+        })
     }
 
     /// The latest `limit` history rows of `channel`, newest first. Rows that
@@ -417,21 +603,10 @@ impl Store {
         substitution: &Substitution,
         recorded_at_ms: i64,
     ) -> Result<(), StoreError> {
-        self.conn
-            .execute(
-                "INSERT INTO substitutions
-                   (channel, media_id, scheduled_ms, replacement_id, recorded_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    substitution.channel,
-                    substitution.media_id.as_str(),
-                    substitution.scheduled_ms,
-                    substitution.replacement.as_ref().map(MediaId::as_str),
-                    recorded_at_ms
-                ],
-            )
-            .map_err(StoreError::database("recording a substitution"))?;
-        Ok(())
+        self.small_write(SmallWrite::Substitution {
+            substitution: substitution.clone(),
+            recorded_at_ms,
+        })
     }
 
     /// `channel`'s substitutions, by scheduled time and then in the order
@@ -477,14 +652,10 @@ impl Store {
     /// Records the viewer's choice `value` for setting `name`, replacing an
     /// earlier one.
     pub fn set_viewer_setting(&mut self, name: &str, value: &str) -> Result<(), StoreError> {
-        self.conn
-            .execute(
-                "INSERT INTO viewer_settings (name, value) VALUES (?1, ?2)
-                 ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-                params![name, value],
-            )
-            .map_err(StoreError::database("writing a viewer setting"))?;
-        Ok(())
+        self.small_write(SmallWrite::ViewerSetting {
+            name: name.to_string(),
+            value: value.to_string(),
+        })
     }
 }
 

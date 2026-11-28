@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{ToSql, Transaction, params};
+use rusqlite::{ToSql, Transaction, TransactionBehavior, params};
 
 use super::{Store, StoreError};
 use crate::library::{
@@ -50,9 +50,11 @@ impl Store {
     ) -> Result<LibraryChanges, StoreError> {
         validate(entries, collections)?;
         let action = "replacing the library cache";
+        // IMMEDIATE takes the write lock before the cache is read, so another
+        // connection's commit cannot come between the read and the write.
         let tx = self
             .conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(StoreError::database(action))?;
         let changes = reconcile_with_cache(&tx, entries)?;
         for (old, new) in &changes.renamed {

@@ -17,7 +17,9 @@ use super::*;
 use crate::clips::{ProbeError, Prober};
 use crate::config::Tz;
 use crate::input::FakeInput;
-use crate::library::{AudioStream, Collection, MediaId, MediaKind, VideoStream};
+use crate::library::{
+    AudioStream, Collection, LibraryChanges, MediaId, MediaItem, MediaKind, VideoStream,
+};
 use crate::overlay::{Banner, clock};
 use crate::player::{
     Command, FakePlayer, Overlay, Picture, PlayerError, Slate, VideoArea, VirtualClock,
@@ -322,6 +324,20 @@ impl Rig {
             trusted,
             _dir: dir,
         }
+    }
+
+    /// Moves the store to a database file in the rig's directory, with the
+    /// same library, its small writes deferred as `surfcult run` has them,
+    /// and returns the file's path for a second connection.
+    fn move_to_file(&mut self) -> std::path::PathBuf {
+        let path = self._dir.path().join("tv.db");
+        let mut file = Store::open(&path).unwrap();
+        let entries = self.store.library_items().unwrap();
+        let collections = self.store.library_collections().unwrap();
+        file.replace_library(&entries, &collections, 0).unwrap();
+        file.defer_busy_writes().unwrap();
+        self.store = file;
+        path
     }
 
     /// The canonical path of a test clip, which is its media id.
@@ -1618,7 +1634,6 @@ fn a_channel_changed_in_the_web_admin_is_regenerated_after_the_freeze() {
     // A channel that did not change keeps its schedule, extended as usual.
     let seven_after = rig.store.events_between(7, T, i64::MAX).unwrap();
     assert_eq!(seven_after[..seven.len()], seven[..]);
-    assert!(rig.tv.upkeep.reconfigured.is_empty());
 }
 
 #[test]
@@ -1905,4 +1920,41 @@ fn tuning_from_a_music_channel_to_a_video_channel_puts_the_picture_back() {
             .iter()
             .any(|c| matches!(c, Command::SetPicture(_)))
     );
+}
+
+#[test]
+fn the_tv_tunes_before_the_upkeep_thread_writes_and_plays_the_schedule_once_it_has() {
+    let mut rig = Rig::new();
+    let path = rig.move_to_file();
+    // The thread's clock check waits for the test, so the tune comes first.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let thread = upkeep::UpkeepThread::spawn(
+        Store::open(&path).unwrap(),
+        &rig.tv.config,
+        None,
+        Box::new(move || released.recv().is_ok()),
+    )
+    .unwrap();
+    rig.tv.set_upkeep(Box::new(thread));
+    rig.start();
+    assert_eq!(rig.tv.channel(), Some(3));
+    assert_eq!(rig.store.schedule_end_ms(3).unwrap(), None);
+    rig.step(T + 500);
+    assert!(rig.take().contains(&Command::ShowStandby));
+
+    release.send(()).unwrap();
+    let mut at = T + 500;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let plays_show = |c: &Command| matches!(c, Command::PlayProgram { media_id, .. } if media_id.as_str() == "show");
+    while !rig.commands().iter().any(plays_show) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the schedule did not reach the TV: {:?}",
+            rig.commands()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        at += 20;
+        rig.step(at);
+    }
+    assert!(rig.store.schedule_end_ms(3).unwrap().is_some());
 }
