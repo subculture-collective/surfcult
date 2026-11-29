@@ -155,7 +155,7 @@ Not checked on the Pi yet (the unit is written but not applied): a cold boot int
 
 ## Updates: the Pi pulls the newest main build
 
-GitHub's job builds the aarch64 binary on every push to `main` and keeps it as the `surfcult-aarch64` artifact for 90 days, with its SHA-256. A timer on the Pi (`surfcult-updater.timer`, every 10 minutes) runs `/usr/local/sbin/surfcult-update`, which:
+GitHub's job builds the aarch64 binary on every push to `main` and keeps it as the `surfcult-aarch64` artifact for 7 days, with its SHA-256 (a pull request's build is kept for 1 day and never installed). A Pi that was off for longer than that finds no artifact for the newest build and installs the next one pushed to `main`. A timer on the Pi (`surfcult-updater.timer`, every 10 minutes) runs `/usr/local/sbin/surfcult-update`, which:
 
 1. asks GitHub for the newest successful push run of `pr-ci.yml` on `main`, and stops if that commit is already installed or failed on this Pi before;
 2. downloads the artifact (the token goes to GitHub only, not to the signed download URL) and checks the file list, the checksum and that it is a 64-bit aarch64 ELF;

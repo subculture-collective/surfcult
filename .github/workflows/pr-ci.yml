@@ -52,8 +52,11 @@ jobs:
             target/release/surfcult
             target/release/surfcult.sha256
           if-no-files-found: error
-          # Long enough that a Pi that was off for a few weeks still finds the latest build.
-          retention-days: 90
+          # The Pi's updater takes only the newest main build. A week covers a
+          # Pi that was off for a few days; one that was off longer installs
+          # the next main build. Pull request builds are not installed and go
+          # after a day, so frequent pushes do not fill the artifact storage.
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 7 }}
 
   ci-gate:
     name: CI gate
