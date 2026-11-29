@@ -580,17 +580,10 @@ fn guide_layers(view: &GuideView, level: Crt, first_row: u32) -> Vec<Overlay> {
     layers
 }
 
-/// The part of the rows' bitmap on screen when it shows from `first_row`.
+/// The rows on screen when their bitmap shows from `first_row`, as the guide
+/// first sends them.
 fn shown_rows(view: &GuideView, level: Crt, first_row: u32) -> Overlay {
-    let rows = finish(super::guide::draw_rows(&view.rows), level);
-    let height = super::guide::VISIBLE.min(rows.height - first_row);
-    let top = rows.y + first_row as i32;
-    let mut part = patch::crop(
-        &rows,
-        Area::new(rows.x, top, rows.x + rows.width as i32, top + height as i32),
-    );
-    part.y = rows.y;
-    part
+    super::guide::RowsBitmap::new(&view.rows).window(&view.rows, first_row, level)
 }
 
 /// Writes the guide over a sample picture to `SURFCULT_PAINT_PREVIEW`, as
@@ -642,14 +635,7 @@ fn whole_guide(view: &GuideView, level: Crt, first_row: u32) -> Vec<u8> {
     let body = finish(guide::draw_whole(view), level);
     let clock = finish(guide::draw_clock("21:16:20"), level);
     let rows = finish(guide::draw_whole_rows(view), level);
-    let height = guide::VISIBLE.min(rows.height - first_row);
-    let top = rows.y + first_row as i32;
-    let mut part = patch::crop(
-        &rows,
-        Area::new(rows.x, top, rows.x + rows.width as i32, top + height as i32),
-    );
-    part.y = rows.y;
-    screen_of(&[body, clock, part])
+    screen_of(&[body, clock, on_screen(&rows, first_row)])
 }
 
 /// How many pixels differ between two screens, and by how much at most.
@@ -730,6 +716,80 @@ fn the_guide_s_layers_match_in_every_case() {
             assert_layers_match(&view, Crt::Heavy, first_row);
         }
     }
+}
+
+/// The part of `rows`, the whole bitmap passed at once, on screen when it
+/// shows from `first_row`.
+fn on_screen(rows: &Overlay, first_row: u32) -> Overlay {
+    let height = super::guide::VISIBLE.min(rows.height - first_row);
+    let top = rows.y + first_row as i32;
+    let mut part = patch::crop(
+        rows,
+        Area::new(rows.x, top, rows.x + rows.width as i32, top + height as i32),
+    );
+    part.y = rows.y;
+    part
+}
+
+/// Asserts that `drawn` is where `whole` is and has its pixels, give or take
+/// a rounding.
+fn assert_same_rows(drawn: &Overlay, whole: &Overlay, what: &str) {
+    assert_eq!(
+        (drawn.x, drawn.y, drawn.width, drawn.height),
+        (whole.x, whole.y, whole.width, whole.height),
+        "{what}"
+    );
+    let apart = drawn
+        .bgra
+        .iter()
+        .zip(&whole.bgra)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max();
+    assert!(apart <= Some(2), "{what} differs by up to {apart:?}");
+}
+
+#[test]
+fn rows_drawn_a_few_at_a_time_look_like_all_of_them_passed_at_once() {
+    use super::guide::{PITCH, RowsBitmap, draw_rows};
+    let view = tall_guide((0, 0));
+    let whole = finish(draw_rows(&view.rows), Crt::Heavy);
+    let mut bitmap = RowsBitmap::new(&view.rows);
+    // The first screenful, partway down; then ones that overlap what is
+    // drawn, one of them partway down a row, and the last.
+    for first_row in [2 * PITCH, 3 * PITCH, PITCH + 40, 6 * PITCH] {
+        let part = bitmap.window(&view.rows, first_row, Crt::Heavy);
+        let what = format!("from row {first_row}");
+        assert_same_rows(&part, &on_screen(&whole, first_row), &what);
+    }
+    // Rows 0 and the one partway down were drawn; the rest is filled in.
+    let mut fills = 0;
+    while bitmap.whole().is_none() {
+        bitmap.fill(&view.rows, 6 * PITCH, Crt::Heavy);
+        fills += 1;
+        assert!(fills <= view.rows.len(), "never whole");
+    }
+    assert_same_rows(bitmap.whole().unwrap(), &whole, "the whole bitmap");
+}
+
+#[test]
+fn filling_draws_a_screenful_at_most_from_the_rows_on_screen_down() {
+    use super::guide::{PITCH, ROWS, RowsBitmap};
+    let view = tall_guide((0, 0));
+    let mut bitmap = RowsBitmap::new(&view.rows);
+    bitmap.window(&view.rows, 2 * PITCH, Crt::Off);
+    // Ten rows with 2 to 5 drawn: 6 to 9, then 0 and 1.
+    let drawn = |bitmap: &RowsBitmap| -> Vec<usize> {
+        (0..view.rows.len())
+            .filter(|&row| bitmap.is_drawn(row))
+            .collect()
+    };
+    assert_eq!(drawn(&bitmap), [2, 3, 4, 5]);
+    assert!(bitmap.whole().is_none());
+    bitmap.fill(&view.rows, 2 * PITCH, Crt::Off);
+    assert_eq!(drawn(&bitmap), (2..2 + 2 * ROWS).collect::<Vec<_>>());
+    bitmap.fill(&view.rows, 2 * PITCH, Crt::Off);
+    assert_eq!(drawn(&bitmap), (0..10).collect::<Vec<_>>());
+    assert!(bitmap.whole().is_some());
 }
 
 #[test]

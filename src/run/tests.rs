@@ -2,7 +2,8 @@
 //! `FakePlayer` (wrapped so single programs, or all of them, can fail as a
 //! Jellyfin error or outage would), a `FakeInput`, an in-memory `Store` whose library cache is the
 //! media source, as in production, and clip pools scanned from a temporary
-//! directory with a fake prober. Nothing sleeps and nothing needs MPV,
+//! directory with a fake prober. Nothing sleeps, except to give a warming
+//! thread time and in the ignored timing test, and nothing needs MPV,
 //! Jellyfin or ffprobe.
 
 use std::cell::Cell;
@@ -13,7 +14,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use super::guide::SCROLL_EVERY_MS;
+use super::guide::{FILL_AFTER_MS, SCROLL_EVERY_MS};
 use super::*;
 use crate::clips::{ProbeError, Prober};
 use crate::config::Tz;
@@ -1498,8 +1499,64 @@ fn six_channels() -> Rig {
     rig
 }
 
+/// Every command that sent rows of the guide to the player: the bitmap's
+/// height, and the first row and the number of rows it shows.
+fn rows_sent(commands: &[Command]) -> Vec<(u32, u32, u32)> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Command::ShowOverlayRows {
+                id,
+                height,
+                first_row,
+                rows,
+                ..
+            } if *id == GUIDE_ROWS_LAYER => Some((*height, *first_row, *rows)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A screenful of the guide's rows, and the whole bitmap of six channels'
+/// rows and the first four again, shown from its top.
+const SCREENFUL: (u32, u32, u32) = (368, 0, 368);
+const SIX_WHOLE: (u32, u32, u32) = (10 * 92, 0, 368);
+
+/// Steps the TV twice once the keys have been quiet since `key_ms`: six
+/// channels' rows are then whole.
+fn fill_guide(rig: &mut Rig, key_ms: i64) {
+    rig.step(key_ms + FILL_AFTER_MS);
+    rig.step(key_ms + FILL_AFTER_MS + 20);
+}
+
 #[test]
-fn moving_past_the_last_row_scrolls_the_rows_without_drawing_them() {
+fn the_guide_sends_the_rows_on_screen_first_and_the_rest_when_the_keys_are_quiet() {
+    let mut rig = six_channels();
+    rig.start();
+    rig.go_live(T);
+    rig.take();
+    rig.press(Key::Guide, T + 10_000);
+    assert_eq!(rows_sent(&rig.take()), [SCREENFUL]);
+    // Not while a key may follow.
+    rig.step(T + 10_000 + FILL_AFTER_MS - 20);
+    assert_eq!(rows_sent(&rig.take()), []);
+    // Four more rows in one step, the last two in the next, and the whole
+    // bitmap once they are drawn.
+    rig.step(T + 10_000 + FILL_AFTER_MS);
+    assert_eq!(rows_sent(&rig.take()), []);
+    rig.step(T + 10_000 + FILL_AFTER_MS + 20);
+    assert_eq!(rows_sent(&rig.take()), [SIX_WHOLE]);
+    rig.step(T + 10_000 + FILL_AFTER_MS + 40);
+    assert_eq!(rows_sent(&rig.take()), []);
+    // Another half hour: the screenful first again, then the rest.
+    rig.press(Key::Right, T + 11_000);
+    assert_eq!(rows_sent(&rig.take()), [SCREENFUL]);
+    fill_guide(&mut rig, T + 11_000);
+    assert_eq!(rows_sent(&rig.take()), [SIX_WHOLE]);
+}
+
+#[test]
+fn a_scroll_before_the_rows_are_whole_sends_the_screenful_it_shows() {
     let mut rig = six_channels();
     rig.start();
     rig.go_live(T);
@@ -1508,8 +1565,56 @@ fn moving_past_the_last_row_scrolls_the_rows_without_drawing_them() {
         rig.press(Key::Previous, T + 10_000 + i * 20);
     }
     rig.take();
-    // The fifth row comes on screen.
+    // The fifth row comes on screen: one screenful, with nothing to scroll.
     rig.press(Key::Previous, T + 10_200);
+    let commands = rig.take();
+    assert_eq!(
+        guide_draws(&commands),
+        [('+', GUIDE_ROWS_LAYER), FOCUS_MOVE[0], FOCUS_MOVE[1]]
+    );
+    assert_eq!(rows_sent(&commands), [SCREENFUL]);
+    // The whole bitmap then shows from where the screen is, one row down.
+    fill_guide(&mut rig, T + 10_200);
+    assert_eq!(rows_sent(&rig.take()), [(10 * 92, 92, 368)]);
+}
+
+#[test]
+fn a_scroll_on_its_own_before_the_rows_are_whole_sends_what_it_shows() {
+    let mut rig = six_channels();
+    rig.start();
+    rig.go_live(T);
+    rig.press(Key::Guide, T + 10_000);
+    rig.take();
+    // No step between the key and the first step of the scroll: partway
+    // down a row, five rows show in part.
+    rig.step(T + 15_100);
+    let first = rig.take();
+    assert_eq!(
+        guide_draws(&first)[..2],
+        [('+', GUIDE_ROWS_LAYER), ('+', GUIDE_FOCUS_LAYER)]
+    );
+    assert_eq!(rows_sent(&first), [SCREENFUL]);
+    // The next steps draw the rest and send it from where the scroll is.
+    rig.step(T + 15_120);
+    rig.step(T + 15_140);
+    assert_eq!(rows_sent(&rig.take()), [(10 * 92, 4, 368)]);
+    rig.step(T + 15_200);
+    assert_eq!(guide_draws(&rig.take())[0], ('>', GUIDE_ROWS_LAYER));
+}
+
+#[test]
+fn moving_past_the_last_row_scrolls_the_rows_without_drawing_them() {
+    let mut rig = six_channels();
+    rig.start();
+    rig.go_live(T);
+    rig.press(Key::Guide, T + 10_000);
+    fill_guide(&mut rig, T + 10_000);
+    for i in 1..4 {
+        rig.press(Key::Previous, T + 10_400 + i * 20);
+    }
+    rig.take();
+    // The fifth row comes on screen.
+    rig.press(Key::Previous, T + 10_600);
     assert_eq!(
         guide_draws(&rig.take()),
         [('>', GUIDE_ROWS_LAYER), FOCUS_MOVE[0], FOCUS_MOVE[1]]
@@ -1522,6 +1627,7 @@ fn the_focus_goes_with_the_rows_when_they_scroll_on_their_own() {
     rig.start();
     rig.go_live(T);
     rig.press(Key::Guide, T + 10_000);
+    fill_guide(&mut rig, T + 10_000);
     rig.take();
     let focus_at = |commands: &[Command]| {
         commands.iter().rev().find_map(|c| match c {
@@ -1598,6 +1704,89 @@ fn a_new_library_reaches_the_open_guide_at_the_next_move() {
         guide_draws(&rig.take()).contains(&('+', GUIDE_ROWS_LAYER)),
         "the rows are read and drawn again"
     );
+}
+
+/// The level `screens` is drawing ahead of time, and the levels it keeps.
+fn warmed(screens: &Screens) -> (Option<Crt>, Vec<Crt>) {
+    (
+        screens.warming.as_ref().map(|(level, _)| *level),
+        screens.kept.iter().map(|(level, _)| *level).collect(),
+    )
+}
+
+/// Steps the TV from `at_ms` until `done`, giving the warming threads time.
+fn step_until(rig: &mut Rig, at_ms: i64, done: impl Fn(&Rig) -> bool) {
+    for _ in 0..3_000 {
+        rig.step(at_ms);
+        if done(rig) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("not done after 30 s");
+}
+
+#[test]
+fn the_screens_are_warmed_once_a_channel_has_settled() {
+    let mut rig = Rig::new();
+    hour_everywhere(&mut rig);
+    rig.start();
+    rig.go_live(T);
+    // The tune settled 1.7 s after the start. Nothing is drawn for a second.
+    rig.step(T + 2_600);
+    assert_eq!(warmed(&rig.tv.guide_bodies), (None, vec![]));
+    rig.take();
+    // Then the guide's body, and the menu's background after it, with
+    // nothing shown.
+    rig.step(T + 2_700);
+    assert_eq!(warmed(&rig.tv.guide_bodies), (Some(Crt::Off), vec![]));
+    assert_eq!(warmed(&rig.tv.menu_backgrounds), (None, vec![]));
+    step_until(&mut rig, T + 2_700, |rig| {
+        !rig.tv.menu_backgrounds.kept.is_empty()
+    });
+    assert_eq!(warmed(&rig.tv.guide_bodies), (None, vec![Crt::Off]));
+    assert_eq!(warmed(&rig.tv.menu_backgrounds), (None, vec![Crt::Off]));
+    assert_eq!(guide_commands(&rig.take()), []);
+    // A new CRT level is warmed the same way.
+    rig.tv
+        .admin(AdminCommand::SetCrt(Crt::Light), T + 3_000, &mut rig.store);
+    step_until(&mut rig, T + 3_000, |rig| {
+        rig.tv.menu_backgrounds.kept.len() == 2
+    });
+    assert_eq!(
+        warmed(&rig.tv.guide_bodies),
+        (None, vec![Crt::Off, Crt::Light])
+    );
+}
+
+#[test]
+fn nothing_is_warmed_during_a_channel_change() {
+    let mut rig = Rig::new();
+    hour_everywhere(&mut rig);
+    rig.start();
+    rig.step(T + 400);
+    rig.go_live(T);
+    // The next channel is tuned before the first was on for a second.
+    rig.press(Key::Next, T + 2_000);
+    rig.step(T + 3_000);
+    assert_eq!(warmed(&rig.tv.guide_bodies), (None, vec![]));
+}
+
+#[test]
+fn a_screen_asked_for_while_it_warms_is_not_drawn_again() {
+    let mut screens = Screens::default();
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    assert!(!screens.warm(Crt::Off, move || {
+        held.recv().unwrap();
+        paint::Canvas::new(8, 4)
+    }));
+    // One thread at a time.
+    assert!(!screens.warm(Crt::Light, || panic!("not while another is drawn")));
+    assert_eq!(warmed(&screens), (Some(Crt::Off), vec![]));
+    go.send(()).unwrap();
+    let drawn = screens.at(Crt::Off, || panic!("the thread draws it"));
+    assert_eq!((drawn.width, drawn.height), (8, 4));
+    assert!(screens.warm(Crt::Off, || panic!("it is kept")));
 }
 
 fn menu_shown(commands: &[Command]) -> usize {
@@ -1724,6 +1913,147 @@ fn left_and_right_do_nothing_outside_the_guide() {
     rig.press(Key::Right, T + 10_500);
     assert_eq!(rig.take(), []);
     assert_eq!(rig.tv.channel(), Some(3));
+}
+
+/// Times the guide's keys with twelve channels and the CRT pass at Heavy,
+/// without MPV, and the longest step in the second after each.
+#[test]
+#[ignore = "timing: cargo test --release --lib run::tests::time_the_guide -- --ignored --nocapture"]
+fn time_the_guide() {
+    use std::time::Instant;
+
+    const RUNS: usize = 15;
+    let twelve = || {
+        let more: String = (9..=25)
+            .step_by(2)
+            .map(|number| {
+                format!(
+                    "\n[[channel]]\nnumber = {number}\nname = \"MORE {number}\"\n\
+                     source = {{ jellyfin_collection = \"Cartoons\" }}\nmode = \"sequential\""
+                )
+            })
+            .collect();
+        let mut rig = Rig::build("jellyfin_collection = \"Cartoons\"", false, &more);
+        for n in (3..=25).step_by(2) {
+            let events: Vec<Event> = (-1..12)
+                .map(|i| {
+                    let start = T + i * 20 * MIN;
+                    program(start, start + 20 * MIN, "show", 0)
+                })
+                .collect();
+            rig.write(n, &events);
+        }
+        rig.tv.settings.crt = Crt::Heavy;
+        rig.start();
+        rig.go_live(T);
+        rig
+    };
+    let timed = |rig: &mut Rig, key: Key, at: i64| {
+        let from = Instant::now();
+        rig.press(key, at);
+        from.elapsed().as_secs_f64() * 1000.0
+    };
+    // The longest of the steps in the second after `at`.
+    let after = |rig: &mut Rig, at: i64| {
+        (1..=50)
+            .map(|i| {
+                let from = Instant::now();
+                rig.step(at + i * 20);
+                from.elapsed().as_secs_f64() * 1000.0
+            })
+            .fold(0.0, f64::max)
+    };
+    let mut times: Vec<(&str, Vec<f64>)> = Vec::new();
+    let mut note = |name: &'static str, ms: f64| match times.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, all)) => all.push(ms),
+        None => times.push((name, vec![ms])),
+    };
+    // The TV has been on the channel a while, and then idle for half a
+    // second, which also lets the screens warm.
+    let idle = |rig: &mut Rig, at: i64| {
+        rig.step(at);
+        std::thread::sleep(Duration::from_millis(500));
+        rig.step(at + 20);
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    for _ in 0..5 {
+        let mut rig = twelve();
+        idle(&mut rig, T + 9_000);
+        note("first guide open", timed(&mut rig, Key::Guide, T + 10_000));
+        note("  longest step after it", after(&mut rig, T + 10_000));
+        rig.press(Key::Back, T + 12_000);
+        idle(&mut rig, T + 13_000);
+        note(
+            "cached guide open after the same idle",
+            timed(&mut rig, Key::Guide, T + 14_000),
+        );
+        let mut rig = twelve();
+        idle(&mut rig, T + 9_000);
+        note("first menu open", timed(&mut rig, Key::Menu, T + 10_000));
+        rig.press(Key::Back, T + 12_000);
+        idle(&mut rig, T + 13_000);
+        note(
+            "cached menu open after the same idle",
+            timed(&mut rig, Key::Menu, T + 14_000),
+        );
+    }
+    let mut rig = twelve();
+    rig.press(Key::Guide, T + 10_000);
+    let mut at = T + 12_000;
+    for _ in 0..RUNS {
+        rig.press(Key::Back, at);
+        note("cached guide open", timed(&mut rig, Key::Guide, at + 100));
+        note("  longest step after it", after(&mut rig, at + 100));
+        at += 2_000;
+    }
+    for _ in 0..RUNS {
+        for key in [Key::Right, Key::Left] {
+            note("Left/Right", timed(&mut rig, key, at));
+            note("  longest step after it", after(&mut rig, at));
+            at += 2_000;
+        }
+    }
+    for _ in 0..RUNS {
+        // Down three rows on screen, then one that scrolls, and back.
+        for i in 0..3 {
+            note(
+                "Up/Down on screen",
+                timed(&mut rig, Key::Previous, at + i * 20),
+            );
+        }
+        note(
+            "Up/Down that scrolls",
+            timed(&mut rig, Key::Previous, at + 100),
+        );
+        for i in 0..4 {
+            rig.press(Key::Next, at + 200 + i * 20);
+        }
+        at += 2_000;
+    }
+    // Down past the screen while the new rows are all that is drawn.
+    for _ in 0..RUNS {
+        rig.press(Key::Right, at);
+        for i in 1..4 {
+            rig.press(Key::Previous, at + i * 20);
+        }
+        note(
+            "Up/Down that scrolls, right after Left/Right",
+            timed(&mut rig, Key::Previous, at + 100),
+        );
+        for i in 0..4 {
+            rig.press(Key::Next, at + 200 + i * 20);
+        }
+        rig.press(Key::Left, at + 400);
+        at += 2_000;
+    }
+    for (name, mut all) in times {
+        all.sort_by(f64::total_cmp);
+        println!(
+            "{name:<46} median {:6.2} ms, most {:6.2} ms",
+            all[all.len() / 2],
+            all[all.len() - 1]
+        );
+    }
 }
 
 #[test]

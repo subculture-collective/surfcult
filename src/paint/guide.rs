@@ -14,16 +14,26 @@
 //! - the body ([`draw_body`]), which is the same every time;
 //! - the slot times and the date ([`draw_header`]);
 //! - the clock cell ([`draw_clock`]), which ticks;
-//! - every channel row, none of them in focus ([`draw_rows`]), which can
+//! - every channel row, none of them in focus ([`RowsBitmap`]), which can
 //!   scroll;
 //! - the focused cell ([`draw_focus`]), put over the rows where they are
 //!   scrolled to ([`place_focus`]);
 //! - the info panel ([`draw_info`]).
 //!
-//! The header, the focused cell and the info panel are patches
+//! The header, the focused cell, the info panel and the rows are patches
 //! ([`patch`](super::patch)): they have the pixels a CRT pass over the whole
-//! would give them. The body and the rows come before the pass, which the
+//! would give them. The body and the clock come before the pass, which the
 //! caller runs; the patches have had it.
+//!
+//! Only [`ROWS`] rows show at a time, and drawing every channel's takes
+//! several times as long, so the rows' bitmap is drawn as it is needed.
+//! [`RowsBitmap::window`] draws only the rows on screen that are not drawn
+//! yet, so a scroll never shows a blank row. [`RowsBitmap::fill`] draws up
+//! to [`ROWS`] more, for the caller to call on later steps until the bitmap
+//! is whole and can be scrolled as it is. Each row is a patch, so the order
+//! they are drawn in makes no difference.
+
+use std::ops::Range;
 
 use tiny_skia::PathBuilder;
 
@@ -102,7 +112,7 @@ pub struct GuideView {
     pub slots: [String; 3],
     /// The date row's text.
     pub date: String,
-    /// Every channel's row, in order; [`draw_rows`] draws them.
+    /// Every channel's row, in order; a [`RowsBitmap`] draws them.
     pub rows: Vec<GuideRow>,
     /// The focused cell: its row in `rows` and its place in that row.
     pub focus: Option<(usize, usize)>,
@@ -353,21 +363,133 @@ fn paint_rows(c: &mut Canvas, rows: &[GuideRow], focus: Option<(u32, usize)>) {
     }
 }
 
-/// The height of the bitmap [`draw_rows`] gives for `rows`.
+/// The height of the rows' bitmap for `rows`.
 fn rows_height(rows: &[GuideRow]) -> u32 {
     (rows.len() as u32).max(1) * PITCH
 }
 
 /// The channel rows, one under another, none of them in focus, as one canvas
-/// with its top left at the first row's place on the screen. The guide shows
-/// [`VISIBLE`] rows of it at a time with `Player::show_overlay_rows` and
-/// scrolls through the rest with `Player::scroll_overlay`. Rows are
-/// [`PITCH`] pixels apart, a multiple of 4, so scrolling by whole rows keeps
-/// the CRT pass's scanlines on the screen's rows.
-pub fn draw_rows(rows: &[GuideRow]) -> Canvas {
+/// with its top left at the first row's place on the screen: what a
+/// [`RowsBitmap`] must look like after the CRT pass.
+#[cfg(test)]
+pub(super) fn draw_rows(rows: &[GuideRow]) -> Canvas {
     let mut c = Canvas::new(GRID_W as u32, rows_height(rows));
     paint_rows(&mut c, rows, None);
     c.at(GRID_X as i32, ROWS_Y as i32)
+}
+
+/// The bitmap of every channel row, none of them in focus, with the CRT pass,
+/// drawn a few rows at a time. The guide shows [`VISIBLE`] rows of it. Rows
+/// are [`PITCH`] pixels apart, a multiple of 4, so showing it from further
+/// down by whole scroll steps keeps the CRT pass's scanlines on the screen's
+/// rows. Every call takes the same rows and level.
+#[derive(Debug)]
+pub struct RowsBitmap {
+    /// The whole bitmap, clear where not drawn, placed as when it shows from
+    /// its top.
+    whole: Overlay,
+    /// Which rows are in it.
+    drawn: Vec<bool>,
+}
+
+impl RowsBitmap {
+    /// A bitmap for `rows`, with none of them drawn.
+    pub fn new(rows: &[GuideRow]) -> Self {
+        let (width, height) = (GRID_W as u32, rows_height(rows));
+        Self {
+            whole: Overlay {
+                x: GRID_X as i32,
+                y: ROWS_Y as i32,
+                width,
+                height,
+                bgra: vec![0; width as usize * height as usize * 4],
+            },
+            drawn: vec![false; rows.len()],
+        }
+    }
+
+    /// What is on screen when the rows show from `first_row` of the bitmap,
+    /// as an overlay of its own at its place. The rows in it that are not
+    /// drawn yet are drawn first: [`ROWS`] of them at most, or one more when
+    /// `first_row` is partway down a row.
+    pub fn window(&mut self, rows: &[GuideRow], first_row: u32, crt: Crt) -> Overlay {
+        let height = VISIBLE.min(self.whole.height.saturating_sub(first_row));
+        let last = (first_row + height).div_ceil(PITCH) as usize;
+        let mut at = (first_row / PITCH) as usize;
+        while let Some(run) = self.missing(at..last, usize::MAX) {
+            at = run.end;
+            self.draw(rows, run, crt);
+        }
+        let top = self.whole.y + first_row as i32;
+        let mut part = patch::crop(
+            &self.whole,
+            Area::new(
+                self.whole.x,
+                top,
+                self.whole.x + self.whole.width as i32,
+                top + height as i32,
+            ),
+        );
+        part.y = ROWS_Y as i32;
+        part
+    }
+
+    /// Draws up to [`ROWS`] rows that follow one another and are not drawn
+    /// yet: the first from the row at `first_row` of the bitmap down, then
+    /// from the top.
+    pub fn fill(&mut self, rows: &[GuideRow], first_row: u32, crt: Crt) {
+        let from = ((first_row / PITCH) as usize).min(self.drawn.len());
+        let run = self
+            .missing(from..self.drawn.len(), ROWS)
+            .or_else(|| self.missing(0..from, ROWS));
+        if let Some(run) = run {
+            self.draw(rows, run, crt);
+        }
+    }
+
+    /// The whole bitmap, once every row is drawn.
+    pub fn whole(&self) -> Option<&Overlay> {
+        self.drawn.iter().all(|&drawn| drawn).then_some(&self.whole)
+    }
+
+    /// Whether row `row` is in the bitmap.
+    #[cfg(test)]
+    pub(super) fn is_drawn(&self, row: usize) -> bool {
+        self.drawn[row]
+    }
+
+    /// The first run of at most `most` rows in `among` that are not drawn.
+    fn missing(&self, among: Range<usize>, most: usize) -> Option<Range<usize>> {
+        let end = among.end.min(self.drawn.len());
+        let start = (among.start..end).find(|&row| !self.drawn[row])?;
+        let len = self.drawn[start..end]
+            .iter()
+            .take(most)
+            .take_while(|&&drawn| !drawn)
+            .count();
+        Some(start..start + len)
+    }
+
+    /// Draws the rows `run`, which start on the glow's grid, as a patch and
+    /// puts it into the bitmap.
+    fn draw(&mut self, rows: &[GuideRow], run: Range<usize>, crt: Crt) {
+        let width = self.whole.width as i32;
+        let part = patch::render(
+            Area::new(
+                0,
+                run.start as i32 * PITCH as i32,
+                width,
+                run.end as i32 * PITCH as i32,
+            ),
+            Area::new(0, 0, width, self.whole.height as i32),
+            (self.whole.x, self.whole.y),
+            crt,
+            |c| paint_rows(c, rows, None),
+        );
+        let start = (part.y - self.whole.y) as usize * width as usize * 4;
+        self.whole.bgra[start..start + part.bgra.len()].copy_from_slice(&part.bgra);
+        self.drawn[run].fill(true);
+    }
 }
 
 /// The row of `view` that shows the focus while the rows show from

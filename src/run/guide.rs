@@ -14,6 +14,11 @@
 //! else. Scrolling moves the player's offset into one tall bitmap of every
 //! row ([`Guide::top_row`]), so nothing is drawn again.
 //!
+//! New rows reach the player as just those on screen. When the keys have been
+//! quiet for [`FILL_AFTER_MS`], the rest of the tall bitmap is drawn, up to
+//! four rows a step, and sent whole ([`RowsState`]). Until then, a scroll
+//! draws the rows it brings on screen and sends the screenful.
+//!
 //! Reading the listings costs far more than moving the focus, so the guide
 //! keeps them until the grid moves to another half hour, or the schedule
 //! changes ([`Guide::forget`]). It also keeps each library item it has read
@@ -28,7 +33,8 @@ use crate::config::{Channel, Tz};
 use crate::guide::{self, Window};
 use crate::library::{Collection, MediaId, MediaItem, MediaKind, MediaSource, SourceError};
 use crate::overlay::{cell_title, clock, program_title};
-use crate::paint::guide::{GuideCell, GuideRow, GuideView, PITCH, ROWS};
+use crate::paint::Crt;
+use crate::paint::guide::{GuideCell, GuideRow, GuideView, PITCH, ROWS, RowsBitmap};
 use crate::player::Overlay;
 use crate::store::Store;
 
@@ -38,6 +44,9 @@ pub const SLOT_MS: i64 = 30 * 60 * 1000;
 pub const SPAN_MS: i64 = 3 * SLOT_MS;
 /// How far ahead the guide can go: 24 hours, in half hours.
 pub const MAX_LATER: i64 = 48;
+/// How long the guide waits without a key before it draws the rows that are
+/// off screen, so that a key pressed again soon does not wait for them.
+pub const FILL_AFTER_MS: i64 = 300;
 /// How long the guide waits without a key before it scrolls.
 pub const IDLE_MS: i64 = 5_000;
 /// How often a scroll step comes.
@@ -65,6 +74,8 @@ pub(super) struct Guide {
     pub(super) clock_drawn: Option<String>,
     /// The bitmap row the rows overlay starts at on screen now.
     pub(super) shown_row: Option<u32>,
+    /// How much of the rows' bitmap is drawn and sent.
+    rows: RowsState,
     /// When the last key came, or the guide opened.
     idle_since_ms: i64,
     /// How many half hours past the current one the grid starts.
@@ -73,6 +84,22 @@ pub(super) struct Guide {
     listing: Option<Listing>,
     /// The library items read since the guide opened.
     items: RefCell<HashMap<MediaId, MediaItem>>,
+}
+
+/// How much of the tall bitmap of every channel's row is drawn and sent.
+#[derive(Debug)]
+enum RowsState {
+    /// Nothing of the rows last read, at the CRT level in use.
+    Undrawn,
+    /// Some or all of it is drawn here; the player has only the rows on
+    /// screen.
+    Parts {
+        bitmap: RowsBitmap,
+        /// The player refused the whole bitmap, so it is not sent again.
+        refused: bool,
+    },
+    /// The player has the whole bitmap, and can scroll it as it is.
+    Whole,
 }
 
 /// The listings of one window.
@@ -128,6 +155,7 @@ impl Guide {
             focus_shown: false,
             clock_drawn: None,
             shown_row: None,
+            rows: RowsState::Undrawn,
             idle_since_ms: now_ms,
             later: 0,
             listing: None,
@@ -163,8 +191,72 @@ impl Guide {
     pub(super) fn redraw(&mut self) {
         self.drawn_for = None;
         self.backdrop = None;
-        self.shown_row = None;
+        self.new_rows();
         self.clock_drawn = None;
+    }
+
+    /// The rows on screen are out of date: what is drawn of them is dropped.
+    pub(super) fn new_rows(&mut self) {
+        self.rows = RowsState::Undrawn;
+        self.shown_row = None;
+    }
+
+    /// Whether the player has the whole bitmap of the rows.
+    pub(super) fn rows_are_whole(&self) -> bool {
+        matches!(self.rows, RowsState::Whole)
+    }
+
+    /// The rows on screen when they show from row `top` of their bitmap, to
+    /// send in place of what the player has, drawing those not drawn yet,
+    /// and whether that is the whole bitmap, as with [`ROWS`] channels or
+    /// fewer. `None` before the first [`Guide::view`].
+    pub(super) fn rows_window(&mut self, top: u32, crt: Crt) -> Option<(Overlay, bool)> {
+        let rows = &self.listing.as_ref()?.view.rows;
+        if !matches!(self.rows, RowsState::Parts { .. }) {
+            self.rows = RowsState::Parts {
+                bitmap: RowsBitmap::new(rows),
+                refused: false,
+            };
+        }
+        match &mut self.rows {
+            RowsState::Parts { bitmap, .. } => {
+                let part = bitmap.window(rows, top, crt);
+                let all = bitmap.whole().is_some_and(|w| w.height == part.height);
+                Some((part, all))
+            }
+            RowsState::Undrawn | RowsState::Whole => None,
+        }
+    }
+
+    /// Once the keys have been quiet at `now_ms`, draws a few more of the
+    /// rows that are off screen, nearest below row `top` first. Returns the
+    /// whole bitmap, to send, when it is complete; then
+    /// [`Guide::rows_sent`] says how that went.
+    pub(super) fn fill_rows(&mut self, now_ms: i64, top: u32, crt: Crt) -> Option<&Overlay> {
+        if now_ms - self.idle_since_ms < FILL_AFTER_MS {
+            return None;
+        }
+        let rows = &self.listing.as_ref()?.view.rows;
+        match &mut self.rows {
+            RowsState::Parts {
+                bitmap,
+                refused: false,
+            } => {
+                bitmap.fill(rows, top, crt);
+                bitmap.whole()
+            }
+            _ => None,
+        }
+    }
+
+    /// The player took the whole bitmap (`taken`), which need not be kept
+    /// here any more, or refused it.
+    pub(super) fn rows_sent(&mut self, taken: bool) {
+        if taken {
+            self.rows = RowsState::Whole;
+        } else if let RowsState::Parts { refused, .. } = &mut self.rows {
+            *refused = true;
+        }
     }
 
     /// The schedule, the channels or the library may have changed: reads
