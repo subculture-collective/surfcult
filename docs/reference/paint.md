@@ -87,14 +87,17 @@ The run loop builds a `GuideView` from the schedule (`run::guide`): the info pan
 | `draw_body()` | a full-screen canvas of what never changes: the fields and the header's and date row's empty cells |
 | `draw_header(&view, level)` | a patch with the slot times and the date |
 | `draw_info(&view.info, level)` | an opaque patch with the info panel's lines |
-| `draw_rows(&view.rows)` | a canvas of every row, none of them in focus |
+| `RowsBitmap::new(&view.rows)` | the bitmap of every row, none of them in focus, still to be drawn |
+| `RowsBitmap::window(&view.rows, first_row, level)` | a patch with the rows on screen when the bitmap shows from `first_row`, after drawing those not drawn yet |
+| `RowsBitmap::fill(&view.rows, first_row, level)` | nothing; draws up to four more rows that follow one another, those from `first_row` down first |
+| `RowsBitmap::whole()` | the whole bitmap, once every row is drawn |
 | `focus_row(&view, first_row)` | which row shows the focus when the rows show from `first_row` of their bitmap: the focused row or its copy among the repeated first rows |
 | `draw_focus(&view, row, level)` | a patch of the rows' bitmap round the focused cell in that row |
 | `place_focus(&patch, &backdrop, first_row)` | the part of that patch among the rows on screen, flattened onto the backdrop |
 | `backdrop(&body)`, `under_rows(&mut backdrop, &header)` | what is on screen under the rows: that part of the body and the header, after the pass |
 | `draw_clock(text)` | a small canvas with the clock cell |
 
-The patches have had the pass; the canvases get it from `finish`.
+The patches, the rows among them, have had the pass; the canvases get it from `finish`.
 
 | Part | Where | Contents |
 | --- | --- | --- |
@@ -104,7 +107,23 @@ The patches have had the pass; the canvases get it from `finish`.
 | Date row | y 614, 40 px tall | the date across the slots |
 | Rows | from y 660, four rows 86 px tall | a channel cell (two-digit number and name in yellow) and program cells: series blue, films maroon, the focused one in the focus colour with a 6 px yellow outline. A program that runs past an edge gets a white arrow there |
 
-The grid runs from 96 px to 1824 px across, inside the area a TV may cut off. Titles that do not fit are cut with an ellipsis, and a sliver of a cell gets no title. `draw_rows` puts every row in one bitmap at the grid's place, 92 px apart (`guide::PITCH`, a multiple of 4), so the guide can show four of them (`guide::VISIBLE`, 368 px) and scroll through the rest. The clock cell is set in VCR OSD Mono.
+The grid runs from 96 px to 1824 px across, inside the area a TV may cut off. Titles that do not fit are cut with an ellipsis, and a sliver of a cell gets no title. A `RowsBitmap` has every row in one bitmap at the grid's place, 92 px apart (`guide::PITCH`, a multiple of 4), so the guide can show four of them (`guide::VISIBLE`, 368 px) and scroll through the rest. It is drawn a few rows at a time, as patches, because only four show ([run.md](run.md#the-guides-rows) says when), and the order makes no difference to its pixels. The clock cell is set in VCR OSD Mono.
+
+### Timings
+
+Median times of a key's whole step in a release build on an Intel i7-12700H, with twelve channels at Heavy and no MPV, so without writing the bitmaps for it. "Before" drew every row at each open and each move in time, and drew the full-screen backgrounds when first asked for.
+
+| Key | Before | Now |
+| --- | --- | --- |
+| First guide open | 53 ms | 23 ms |
+| Later guide opens | 34 ms | 18 ms |
+| Left or Right | 34 ms | 18 ms |
+| Up or Down, on screen | 5.4 ms | 5.4 ms |
+| Up or Down that scrolls | 5.4 ms | 5.4 ms |
+| Up or Down that scrolls to a row not drawn yet | 5.1 ms | 7.8 ms |
+| First Picture menu open | 32 ms | 13 ms |
+
+The first opens come after the TV was idle for a second, which slows the next step a little: a later guide open after the same wait takes 25 ms. After an open or a move in time, the longest step that draws the other rows took 7.6 ms. To measure: `cargo test --release --lib run::tests::time_the_guide -- --ignored --nocapture`.
 
 ## The menu
 
@@ -140,4 +159,4 @@ Both are white with a black shadow at 50% alpha, 3 px right and down. The bug's 
 
 `src/paint/tests.rs` checks the fonts, text placement and shadows, bevels, gradients, the overlay's byte order, and the pass: Off, transparency, the scanline rows and their phase, Heavy against Light, glow reach, the colour fringe and premultiplied output; the mark's bounds, the watermark's size, position and clear margin, fading, the banner's place and a long title cut with an ellipsis. With `SURFCULT_PAINT_PREVIEW=<dir>`, `cargo test --lib paint::tests::preview` also writes a sample drawing as `paint-flat.png`, `paint-heavy.png` and `paint-light.png` to look at, and `paint::tests::preview_watermark` writes both watermark forms over a sample picture with the pass at Heavy and Off, `paint::tests::preview_banner` writes the banner, `paint::tests::preview_guide` writes the guide over a picture in the video's quarter, `paint::tests::preview_menu` writes the menu, and `paint::tests::preview_now_playing` writes the cover card with a sample cover at Heavy, the card without a cover and with a title cut short, and the now-playing line. The tests also check the card's size, opacity, the cover's place and shape, the mark without one, the band, the clear area under it and the line's place.
 
-The guide's and the menu's layers are put together as MPV would and compared with each screen drawn in one piece and passed whole, to within 2 levels: one scrolled guide and the menu at Heavy in every run. `cargo test --release --lib paint:: -- --ignored the_guide` also compares every cell in focus at every level and whole loops of the scroll; run it after changing the guide's drawing or the pass. `src/paint/patch.rs` checks a patch against the same rectangle of the whole, and flattening.
+Rows drawn a few at a time, at any place in the bitmap, are compared with all of them passed at once, to within 2 levels, and filling is checked to draw four rows at most, from the screen down. The guide's and the menu's layers are put together as MPV would and compared with each screen drawn in one piece and passed whole, to within 2 levels: one scrolled guide and the menu at Heavy in every run. `cargo test --release --lib paint:: -- --ignored the_guide` also compares every cell in focus at every level and whole loops of the scroll; run it after changing the guide's drawing or the pass. `src/paint/patch.rs` checks a patch against the same rectangle of the whole, and flattening.

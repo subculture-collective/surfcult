@@ -17,8 +17,9 @@
 //! 3. when the tuner's sequence has settled, on a program or on the stand-by
 //!    card, hands the screen to the playback driver and shows the banner;
 //! 4. lets the driver move the screen to the next event when one starts;
-//! 5. clears the banner when its time is up, and shows, fades or hides the
-//!    SCTV watermark ([`watermark`]);
+//! 5. clears the banner when its time is up, draws what of the guide or the
+//!    menu is due, warms their full-screen drawings once a channel has
+//!    settled, and shows, fades or hides the SCTV watermark ([`watermark`]);
 //! 6. takes what the upkeep finished, and asks it to keep every channel's
 //!    schedule filled when that is due.
 //!
@@ -70,6 +71,7 @@ mod upkeep;
 mod watermark;
 
 use std::collections::{HashMap, HashSet};
+use std::thread::{self, JoinHandle};
 
 use guide::{Guide, clock_with_seconds};
 use menu::{CRT_SETTING, Menu, crt_name, next_crt};
@@ -186,6 +188,10 @@ const CLIPS_EVERY_MS: i64 = 5_000;
 /// channel is on, as their programs change.
 const NEIGHBOURS_EVERY_MS: i64 = 5 * 60 * 1000;
 
+/// How long after a channel settles the screens are warmed, so drawing them
+/// does not compete with the channel change.
+const WARM_AFTER_MS: i64 = 1_000;
+
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// The TV. See the module documentation.
@@ -201,6 +207,8 @@ pub struct Tv<P, I> {
     clock_trusted: Box<dyn FnMut() -> bool>,
     settings: Settings,
     channel: Option<u32>,
+    /// When the tune that is on screen settled.
+    settled_ms: i64,
     banner_pending: bool,
     banner_until_ms: Option<i64>,
     /// What the banner said the last time it was shown.
@@ -213,8 +221,9 @@ pub struct Tv<P, I> {
     /// The Picture menu, while it is open.
     menu: Option<Menu>,
     /// The guide's body and the menu's background with the CRT pass, kept
-    /// for each level they were shown at: neither ever changes, and the pass
-    /// over a whole screen is slow.
+    /// for each level: neither ever changes, and the pass over a whole screen
+    /// is slow. [`warm_screens`](Self::warm_screens) draws them for the
+    /// level in use before they are asked for.
     guide_bodies: Screens,
     menu_backgrounds: Screens,
     watermark: Watermark,
@@ -298,6 +307,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             clock_trusted,
             settings,
             channel: None,
+            settled_ms: 0,
             banner_pending: false,
             banner_until_ms: None,
             banner_shown: None,
@@ -406,6 +416,7 @@ impl<P: Player, I: Input> Tv<P, I> {
         self.banner(now_ms, store);
         self.draw_guide(now_ms, store);
         self.draw_menu();
+        self.warm_screens(now_ms);
         self.show_picture(store);
         self.show_watermark(now_ms);
         if self.neighbours_due_ms.is_some_and(|due| now_ms >= due) {
@@ -745,12 +756,14 @@ impl<P: Player, I: Input> Tv<P, I> {
         }
         match self.tuner.state().clone() {
             State::Live { channel } => {
+                self.settled_ms = now_ms;
                 self.driver.join_live(channel, now_ms, store);
                 self.banner_pending = true;
                 self.watermark.landed(now_ms);
                 self.neighbours_due_ms = Some(now_ms);
             }
             State::Failed { channel, reason } => {
+                self.settled_ms = now_ms;
                 eprintln!("surfcult: channel {channel}: {reason}");
                 if !reason.shows_standby()
                     && let Err(e) = self.tuner.player_mut().show_standby()
@@ -902,6 +915,21 @@ impl<P: Player, I: Input> Tv<P, I> {
         }
     }
 
+    /// Once a channel has been on for [`WARM_AFTER_MS`], has the guide's
+    /// body and then the menu's background drawn at the CRT level in use, on
+    /// a thread of their own, so the first open does not wait for them.
+    fn warm_screens(&mut self, now_ms: i64) {
+        if !self.driver.following() || now_ms - self.settled_ms < WARM_AFTER_MS {
+            return;
+        }
+        let crt = self.settings.crt;
+        if self.guide_bodies.warm(crt, paint::guide::draw_body) {
+            self.menu_backgrounds.warm(crt, move || {
+                paint::menu::draw_background(&Menu::new().view(crt))
+            });
+        }
+    }
+
     /// A key while the guide is open. Returns whether the guide used it;
     /// a key it does not use goes on to the usual handling.
     fn guide_key(&mut self, key: Key, now_ms: i64) -> bool {
@@ -1004,7 +1032,8 @@ impl<P: Player, I: Input> Tv<P, I> {
     /// Draws what of the open guide changed: the focused cell and the info
     /// panel when the focus moved, also the rows and the header when the
     /// grid moved to another half hour, the clock when its second changed,
-    /// and the rows' and the focused cell's place when the rows scroll.
+    /// and the rows' and the focused cell's place when the rows scroll. A
+    /// step with none of that to do may draw rows that are off screen.
     fn draw_guide(&mut self, now_ms: i64, store: &Store) {
         let Some(mut guide) = self.guide.take() else {
             return;
@@ -1016,9 +1045,11 @@ impl<P: Player, I: Input> Tv<P, I> {
             self.draw_guide_layers(&mut guide, top, now_ms, store);
         } else if guide.shown_row.is_some_and(|shown| shown != top) {
             let player = self.tuner.player_mut();
-            if scroll_guide_rows(player, &mut guide, top) {
+            if move_guide_rows(player, &mut guide, top, crt) {
                 show_guide_focus(player, &mut guide, top, crt);
             }
+        } else if let Some(shown) = guide.shown_row {
+            fill_guide_rows(self.tuner.player_mut(), &mut guide, shown, now_ms, crt);
         }
         let clock = clock_with_seconds(now_ms, timezone);
         if guide.clock_drawn.as_deref() != Some(clock.as_str()) {
@@ -1067,18 +1098,11 @@ impl<P: Player, I: Input> Tv<P, I> {
                 paint::guide::under_rows(backdrop, &header);
             }
         }
-        if changed.rows || guide.shown_row.is_none() {
-            let rows = paint::finish(paint::guide::draw_rows(&view.rows), crt);
-            let visible = paint::guide::VISIBLE.min(rows.height.saturating_sub(top));
-            match player.show_overlay_rows(GUIDE_ROWS_LAYER, &rows, top, visible) {
-                Ok(()) => guide.shown_row = Some(top),
-                Err(e) => {
-                    guide.shown_row = None;
-                    eprintln!("surfcult: cannot show the guide's rows: {e}");
-                }
-            }
-        } else if guide.shown_row != Some(top) {
-            scroll_guide_rows(player, guide, top);
+        if changed.rows {
+            guide.new_rows();
+        }
+        if guide.shown_row != Some(top) {
+            move_guide_rows(player, guide, top, crt);
         }
         guide.focus_cells.clear();
         show_guide_focus(player, guide, top, crt);
@@ -1372,19 +1396,50 @@ impl<P: Player, I: Input> Tv<P, I> {
     }
 }
 
-/// Shows the guide's rows, already sent, from their row `top`. Only a guide
-/// with more rows than fit on screen is ever scrolled. Returns whether the
-/// player did it.
-fn scroll_guide_rows(player: &mut impl Player, guide: &mut Guide, top: u32) -> bool {
-    match player.scroll_overlay(GUIDE_ROWS_LAYER, top, paint::guide::VISIBLE) {
-        Ok(()) => {
-            guide.shown_row = Some(top);
-            true
-        }
-        Err(e) => {
-            eprintln!("surfcult: cannot scroll the guide: {e}");
-            false
-        }
+/// Shows the guide's rows from their row `top`: by scrolling the whole
+/// bitmap when the player has it, else by sending the rows on screen. Only a
+/// guide with more rows than fit on screen is ever scrolled. Returns whether
+/// the player did it.
+fn move_guide_rows(player: &mut impl Player, guide: &mut Guide, top: u32, crt: Crt) -> bool {
+    if guide.shown_row.is_some() && guide.rows_are_whole() {
+        return match player.scroll_overlay(GUIDE_ROWS_LAYER, top, paint::guide::VISIBLE) {
+            Ok(()) => {
+                guide.shown_row = Some(top);
+                true
+            }
+            Err(e) => {
+                eprintln!("surfcult: cannot scroll the guide: {e}");
+                false
+            }
+        };
+    }
+    let Some((part, all)) = guide.rows_window(top, crt) else {
+        return false;
+    };
+    let result = player.show_overlay_rows(GUIDE_ROWS_LAYER, &part, 0, part.height);
+    guide.shown_row = result.is_ok().then_some(top);
+    if let Err(e) = result {
+        eprintln!("surfcult: cannot show the guide's rows: {e}");
+        return false;
+    }
+    if all {
+        guide.rows_sent(true);
+    }
+    true
+}
+
+/// Draws a few of the guide's rows that are off screen, when one is due, and
+/// once all are drawn sends the whole bitmap, showing from row `top` as the
+/// screen does already.
+fn fill_guide_rows(player: &mut impl Player, guide: &mut Guide, top: u32, now_ms: i64, crt: Crt) {
+    let Some(whole) = guide.fill_rows(now_ms, top, crt) else {
+        return;
+    };
+    let visible = paint::guide::VISIBLE.min(whole.height.saturating_sub(top));
+    let result = player.show_overlay_rows(GUIDE_ROWS_LAYER, whole, top, visible);
+    guide.rows_sent(result.is_ok());
+    if let Err(e) = result {
+        eprintln!("surfcult: cannot show the guide's rows: {e}");
     }
 }
 
@@ -1421,19 +1476,60 @@ fn show_guide_focus(player: &mut impl Player, guide: &mut Guide, top: u32, crt: 
 }
 
 /// Full-screen drawings that never change, with the CRT pass at each level
-/// they have been asked for at.
+/// they have been asked for or warmed at.
 #[derive(Default)]
-struct Screens(Vec<(Crt, Overlay)>);
+struct Screens {
+    kept: Vec<(Crt, Overlay)>,
+    /// The level being drawn ahead of time, and the thread that draws it.
+    warming: Option<(Crt, JoinHandle<Overlay>)>,
+}
 
 impl Screens {
-    /// The drawing at `crt`: the one kept, or `draw`'s with the pass.
+    /// The drawing at `crt`: the one kept, the one being warmed, once done,
+    /// or `draw`'s with the pass.
     fn at(&mut self, crt: Crt, draw: impl FnOnce() -> paint::Canvas) -> &Overlay {
-        let kept = self.0.iter().position(|(level, _)| *level == crt);
-        let index = kept.unwrap_or_else(|| {
-            self.0.push((crt, paint::finish(draw(), crt)));
-            self.0.len() - 1
+        if matches!(self.warming, Some((level, _)) if level == crt) {
+            self.collect();
+        }
+        let index = self.index(crt).unwrap_or_else(|| {
+            self.kept.push((crt, paint::finish(draw(), crt)));
+            self.kept.len() - 1
         });
-        &self.0[index].1
+        &self.kept[index].1
+    }
+
+    /// Draws `draw`'s with the pass at `crt` on a thread of its own, unless
+    /// it is kept or a thread is at work already. Never waits. Returns
+    /// whether it is kept, so there is nothing left to do for this level.
+    fn warm(&mut self, crt: Crt, draw: impl FnOnce() -> paint::Canvas + Send + 'static) -> bool {
+        if matches!(&self.warming, Some((_, thread)) if thread.is_finished()) {
+            self.collect();
+        }
+        if self.index(crt).is_some() {
+            return true;
+        }
+        if self.warming.is_none() {
+            // Without a thread it is drawn when it is first shown.
+            self.warming = thread::Builder::new()
+                .name("surfcult-warm".into())
+                .spawn(move || paint::finish(draw(), crt))
+                .ok()
+                .map(|thread| (crt, thread));
+        }
+        false
+    }
+
+    fn index(&self, crt: Crt) -> Option<usize> {
+        self.kept.iter().position(|(level, _)| *level == crt)
+    }
+
+    /// Keeps what the thread drew, waiting for it to finish.
+    fn collect(&mut self) {
+        if let Some((crt, thread)) = self.warming.take()
+            && let Ok(drawn) = thread.join()
+        {
+            self.kept.push((crt, drawn));
+        }
     }
 }
 
