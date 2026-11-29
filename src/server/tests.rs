@@ -586,6 +586,43 @@ impl MediaSource for Counted<'_> {
 }
 
 #[test]
+fn xmltv_reads_each_item_once_over_its_seven_days() {
+    let mut store = Store::open_in_memory().unwrap();
+    let entries = [LibraryEntry {
+        item: MediaItem::new("show", "show", MediaKind::Episode, 60 * 60_000),
+        path: None,
+    }];
+    store.replace_library(&entries, &[], 42).unwrap();
+    // The same program every hour for a week.
+    let events: Vec<Event> = (0i64..7 * 24)
+        .map(|hour| {
+            let start = NOW + hour * 60 * 60_000;
+            event(start, start + 60 * 60_000, "show", EventKind::Program)
+        })
+        .collect();
+    store.write_events(3, &events).unwrap();
+    let media = Counted {
+        store: &store,
+        resolved: Default::default(),
+    };
+
+    let rows = xmltv::listings(
+        &store,
+        &media,
+        &Config::parse(EXAMPLE).unwrap(),
+        Window {
+            from_ms: NOW,
+            to_ms: NOW + crate::schedule::HORIZON_MS,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(media.resolved.into_inner(), ["show"]);
+    let three = rows.iter().find(|row| row.channel == 3).unwrap();
+    assert_eq!(three.cells.len(), 7 * 24);
+}
+
+#[test]
 fn the_guide_reads_each_item_once_however_often_it_is_on() {
     let mut store = Store::open_in_memory().unwrap();
     let entries =
