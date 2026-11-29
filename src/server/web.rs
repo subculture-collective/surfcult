@@ -235,13 +235,13 @@ pub(super) fn titled_rows(
 /// times (its genres, its title, whether it is a film), a program can be on
 /// many times, and each read from the library cache is four queries on the
 /// connection every other store read waits for.
-struct ResolveOnce<'a, M> {
+pub(super) struct ResolveOnce<'a, M> {
     media: &'a M,
     items: RefCell<HashMap<MediaId, Result<MediaItem, SourceError>>>,
 }
 
 impl<'a, M: MediaSource> ResolveOnce<'a, M> {
-    fn new(media: &'a M) -> Self {
+    pub(super) fn new(media: &'a M) -> Self {
         Self {
             media,
             items: RefCell::default(),

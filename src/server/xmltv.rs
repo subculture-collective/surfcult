@@ -12,9 +12,13 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 
+use super::web::ResolveOnce;
 use super::{ApiError, AppState, read_store};
-use crate::guide::{self, Window};
+use crate::config::Config;
+use crate::guide::{self, Row, Window};
+use crate::library::MediaSource;
 use crate::schedule::HORIZON_MS;
+use crate::store::{Store, StoreError};
 
 pub(super) async fn guide(State(state): State<AppState>) -> Result<Response, ApiError> {
     let from_ms = (state.now)();
@@ -23,12 +27,9 @@ pub(super) async fn guide(State(state): State<AppState>) -> Result<Response, Api
         to_ms: from_ms.saturating_add(HORIZON_MS),
     };
     let config = state.config();
-    let rows = read_store(&state, move |store| {
-        let all: Vec<_> = config.channels.iter().collect();
-        guide::listings(store, store, &all, config.timezone, window)
-    })
-    .await
-    .map_err(|message| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let rows = read_store(&state, move |store| listings(store, store, &config, window))
+        .await
+        .map_err(|message| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?;
 
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tv generator-info-name=\"surfcult\">\n",
@@ -62,6 +63,19 @@ pub(super) async fn guide(State(state): State<AppState>) -> Result<Response, Api
     }
     xml.push_str("</tv>\n");
     Ok(([(header::CONTENT_TYPE, "application/xml")], xml).into_response())
+}
+
+/// Every channel's guide rows for `window`, reading each item from `media`
+/// once: seven days hold the same programs many times over.
+pub(super) fn listings(
+    store: &Store,
+    media: &impl MediaSource,
+    config: &Config,
+    window: Window,
+) -> Result<Vec<Row>, StoreError> {
+    let media = ResolveOnce::new(media);
+    let all: Vec<_> = config.channels.iter().collect();
+    guide::listings(store, &media, &all, config.timezone, window)
 }
 
 fn channel_id(number: u32) -> String {
