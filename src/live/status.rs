@@ -161,7 +161,10 @@ fn parse(json: &str) -> Option<LiveStatus> {
         value
             .pointer(&format!("/metadata/{key}"))
             .and_then(Value::as_str)
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .map(|s| {
+                let drawable: String = s.chars().filter(|c| !is_emoji(*c)).collect();
+                drawable.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
             .unwrap_or_default()
     };
     Some(LiveStatus {
@@ -170,6 +173,15 @@ fn parse(json: &str) -> Option<LiveStatus> {
         author: text("author"),
         category: text("category"),
     })
+}
+
+/// Whether `c` is an emoji or one of its joiners and selectors, which the
+/// banner's and the guide's fonts cannot draw.
+fn is_emoji(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x1_F000..=0x1_FAFF | 0x2600..=0x27BF | 0xFE00..=0xFE0F | 0x200D
+    )
 }
 
 fn lock(known: &Mutex<Known>) -> std::sync::MutexGuard<'_, Known> {
@@ -241,7 +253,8 @@ mod tests {
             parse(live),
             Some(LiveStatus {
                 live: true,
-                title: "lofi hip hop radio 📚 beats to relax/study to".into(),
+                // The fonts have no emoji.
+                title: "lofi hip hop radio beats to relax/study to".into(),
                 author: "LofiGirl".into(),
                 category: "Music".into(),
             })
