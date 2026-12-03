@@ -70,6 +70,10 @@ pub enum PlayerEvent {
     ClipEnded,
     /// The queued program is on screen, at this position in the media.
     ProgramStarted { position_ms: u64, duration_ms: u64 },
+    /// The program on screen reached its end, as a livestream does when it
+    /// stops. A scheduled program is replaced at its event's end, so only
+    /// live channels act on this.
+    ProgramEnded,
     /// The clip or program on screen could not be played: it would not
     /// open, or it broke off with an error. Nothing plays until the next
     /// command.
@@ -87,6 +91,8 @@ pub enum Slate {
     TechnicalDifficulties,
     /// The system clock is not synchronized yet, so nothing is scheduled.
     ClockNotSet,
+    /// A live channel's stream is not live.
+    OffAir,
 }
 
 impl Slate {
@@ -95,6 +101,7 @@ impl Slate {
         match self {
             Self::TechnicalDifficulties => "TECHNICAL DIFFICULTIES",
             Self::ClockNotSet => "SETTING THE CLOCK",
+            Self::OffAir => "OFF AIR",
         }
     }
 }

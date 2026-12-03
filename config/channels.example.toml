@@ -124,7 +124,7 @@ between = { pool = "bumps" }
 # channel, in place of a schedule (issue #130). It takes `live` and an optional
 # `quality`, streamlink's stream names best first ("best" when left out), and
 # none of source, sources, mode, blocks, grid, breaks, between, filler,
-# sign_off or picture. Until playback lands it shows the stand-by card.
+# sign_off or picture. It needs streamlink on the Pi; offline, it shows OFF AIR.
 # [[channel]]
 # number = 40
 # name = "LOFI"

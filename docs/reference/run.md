@@ -45,6 +45,7 @@ Every channel in the config is listed; the config has no way to disable one.
 | `SURFCULT_BANNER_SECONDS` | Seconds the banner stays up. Default 5. |
 | `SURFCULT_API_ADDR`, `SURFCULT_API_TOKEN`, `SURFCULT_API_TOKEN_FILE` | The web admin's address and token, as for `surfcult serve`; see [api.md](api.md#settings) and the web admin below. |
 | `SURFCULT_CRT` | The default CRT pass on the interface (the banner, the watermark, the guide and the menu): `heavy` (the default), `light` or `off`. A level the viewer chose in the Picture menu wins over it. See [paint.md](paint.md#the-crt-pass). |
+| `SURFCULT_STREAMLINK` | The streamlink that [live channels](#live-channels) run. Default `streamlink`, found on `PATH`. |
 | `SURFCULT_AUDIO_DEVICE` | MPV's audio device. Default `alsa/plughw:CARD=vc4hdmi0,DEV=0`, the first HDMI port. List the devices with `mpv --audio-device=help`; the second port is `alsa/plughw:CARD=vc4hdmi1,DEV=0`. |
 | `SURFCULT_CLOCK_TRUSTED` | `1` trusts the clock and `0` distrusts it, overriding systemd. For testing. |
 | `XDG_RUNTIME_DIR` | MPV's runtime directory is `$XDG_RUNTIME_DIR/surfcult`, or `/run/user/<uid>/surfcult` without it. |
@@ -274,6 +275,19 @@ The SCTV watermark is the station bug in the top-right corner, drawn in overlay 
 - A channel change hides it at once, and a player restart forgets it; it comes back with the next landing.
 
 Each form is drawn and given the CRT pass once, on first use, and then only scaled for each step of a fade.
+
+## Live channels
+
+A channel with `live` plays a livestream, such as a Twitch channel, and has no schedule ([the plan](../superpowers/specs/2026-12-03-live-channels.md)). Neither the tuner's sequence nor the playback driver applies to it; the loop keeps the screen itself (`src/run/live.rs`) and the feed comes from `live::LiveFeeds`:
+
+- Tuning one shows static and starts its feed: streamlink, which finds the stream and serves it on a free local port (`live::StreamlinkFeeds`, see `src/live/mod.rs` for its arguments). Only the tuned live channel has a feed, and leaving the channel stops it.
+- When the feed is live, the tune-in clip plays with the stream queued behind it. The clip is picked for a start-up of 4 seconds (`Timing::live_start_ms`; measured 3.0 s on the Pi for a 1080p30 Twitch stream). There is no live position, so no seek. The banner shows when the stream starts.
+- When the channel is offline, streamlink says so at once and checks again every 60 seconds. The stand-by card shows OFF AIR (`Slate::OffAir`) and the banner shows; the stream plays as soon as the feed finds it live.
+- When the stream ends or fails (`PlayerEvent::ProgramEnded` or `Failed`), the card shows OFF AIR and a new feed starts, which finds the channel offline or live again.
+- A feed that fails (streamlink missing, an error, an exit) shows OFF AIR, is logged once and is started again a minute later.
+- A player restart shows static and starts a new feed, since the stream's server lost its client.
+
+The banner of a live channel has no program yet; the guide shows the channel with nothing scheduled. Both get the stream's title in a later step.
 
 ## Music channels
 

@@ -148,6 +148,11 @@ impl FakePlayer {
         });
     }
 
+    /// Tells the player the program on screen reached its end.
+    pub fn program_ended(&mut self) {
+        self.events.push_back(PlayerEvent::ProgramEnded);
+    }
+
     /// Tells the player the item on screen could not be played.
     pub fn failed(&mut self) {
         self.events.push_back(PlayerEvent::Failed);

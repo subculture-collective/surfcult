@@ -153,6 +153,7 @@ The visualizer was chosen for its cost. On Kvant (Ryzen 9 9900X, FFmpeg 7.1, one
 | MPV event | `PlayerEvent` |
 | --- | --- |
 | `end-file` with reason `eof` for a clip | `ClipEnded` |
+| `end-file` with reason `eof` for the program on screen | `ProgramEnded` (only live channels act on it; the driver replaces a scheduled program at its event's end) |
 | the first `playback-restart` of a program | `ProgramStarted { position_ms }`, from `time-pos` plus the stream offset, or the requested start if `time-pos` is unavailable |
 | `end-file` with reason `error` for the clip or program on screen | `Failed` |
 | (watchdog) | `Restarted` |

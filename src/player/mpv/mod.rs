@@ -66,9 +66,10 @@
 //! # Events
 //!
 //! - `end-file` with reason `eof` for a clip becomes
-//!   [`PlayerEvent::ClipEnded`]. Static, the stand-by card and programs
-//!   never produce one, and nor does an entry that a later command replaced
-//!   or stopped.
+//!   [`PlayerEvent::ClipEnded`], and for the program on screen
+//!   [`PlayerEvent::ProgramEnded`]. Static and the stand-by card never
+//!   produce either, and nor does an entry that a later command replaced or
+//!   stopped.
 //! - `end-file` with reason `error` for the clip or program on screen (a
 //!   missing file, a stream that would not open or broke off) becomes
 //!   [`PlayerEvent::Failed`].
