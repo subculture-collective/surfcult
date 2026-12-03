@@ -16,7 +16,10 @@ number = 40
 name = "LOFI"
 live = "https://twitch.tv/lofigirl"
 quality = "1080p,720p,best"   # optional; streamlink's stream list, default "best"
+offline = "hide"              # optional; "card" (default) or "hide"
 ```
+
+`offline = "hide"` leaves the channel out of Up, Down and the guide while the status worker last found it offline. Its number still tunes it, to the OFF AIR card.
 
 `live` replaces `source`, `sources`, `mode`, `blocks` and `default`. A live channel cannot have `grid`, `breaks`, `between`, `filler`, `sign_off` or `picture`; `check-config` names each one it finds. Any URL streamlink has a plugin for works; Twitch is the one tested.
 
@@ -89,7 +92,7 @@ Each step is one pull request.
 
 ## Later
 
-- Hide a live channel while it is offline: skip it on channel up and down and leave it out of the guide.
+- ~~Hide a live channel while it is offline~~: built as `offline = "hide"`.
 - Play the channel's recent VODs while it is offline. Listing them needs the Twitch API or `yt-dlp`.
 - A Twitch OAuth token for subscribers and Turbo (no ads). It goes in a streamlink config file with mode 600, never on a command line.
 - A slate during Twitch ads in place of a frozen picture.

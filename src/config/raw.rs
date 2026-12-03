@@ -15,8 +15,8 @@ use crate::input::KeyMap;
 use super::duration::{parse_duration, parse_minute_of_day};
 use super::{
     Between, Block, Breaks, Channel, ClipKind, Config, DEFAULT_LIVE_QUALITY, DEFAULT_TUNE_IN_POOL,
-    Day, Display, Filter, Interlude, InterstitialPool, Lineup, Mode, Picture, Plan, PoolUse,
-    Problem, Rotation, SignOff, Source, Tz, WeightedPool, WeightedSource,
+    Day, Display, Filter, Interlude, InterstitialPool, Lineup, Mode, Offline, Picture, Plan,
+    PoolUse, Problem, Rotation, SignOff, Source, Tz, WeightedPool, WeightedSource,
 };
 
 #[derive(Deserialize)]
@@ -51,6 +51,7 @@ struct RawChannel {
     mode: Option<String>,
     live: Option<String>,
     quality: Option<String>,
+    offline: Option<String>,
     grid: Option<String>,
     breaks: Option<RawBreaks>,
     between: Option<RawBetween>,
@@ -549,6 +550,9 @@ impl RawChannel {
         if self.quality.is_some() {
             problems.add(at("quality"), "a quality needs live");
         }
+        if self.offline.is_some() {
+            problems.add(at("offline"), "offline needs live");
+        }
         let Some(mode) = self.mode.as_deref() else {
             problems.add(at("mode"), "missing; set a mode, or live for a livestream");
             return None;
@@ -644,12 +648,24 @@ impl RawChannel {
                 format!("{quality:?} is not a list of stream names such as \"1080p,720p,best\""),
             );
         }
+        let offline = match self.offline.as_deref() {
+            None | Some("card") => Offline::Card,
+            Some("hide") => Offline::Hide,
+            Some(other) => {
+                problems.add(
+                    at("offline"),
+                    format!("{other:?} is not \"card\" or \"hide\""),
+                );
+                Offline::Card
+            }
+        };
         if problems.0.len() > before {
             return None;
         }
         Some(Plan::Live {
             url: url.to_string(),
             quality: quality.to_string(),
+            offline,
         })
     }
 }

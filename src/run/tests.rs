@@ -221,12 +221,19 @@ impl Rig {
     /// As [`Rig::new`], with live channel 9 on `https://twitch.tv/nine` at
     /// `720p,best`, whose feeds the returned [`FakeFeeds`] steers.
     fn live() -> (Self, FakeFeeds) {
+        Self::live_with("")
+    }
+
+    /// As [`Rig::live`], with `extra` keys on channel 9.
+    fn live_with(extra: &str) -> (Self, FakeFeeds) {
         let mut rig = Self::build_with(
             "jellyfin_collection = \"Cartoons\"",
             false,
             "",
             false,
-            "[[channel]]\nnumber = 9\nname = \"NINE\"\nlive = \"https://twitch.tv/nine\"\nquality = \"720p,best\"",
+            &format!(
+                "[[channel]]\nnumber = 9\nname = \"NINE\"\nlive = \"https://twitch.tv/nine\"\nquality = \"720p,best\"\n{extra}"
+            ),
         );
         let feeds = FakeFeeds::new();
         rig.tv.set_feeds(Box::new(feeds.clone()));
@@ -2713,4 +2720,45 @@ fn a_live_channels_banner_names_the_stream_and_a_tune_checks_it() {
     rig.step(T + 20_000);
     rig.press(Key::Banner, T + 21_000);
     assert_eq!(rig.tv.banner_shown().unwrap().title, "OFF AIR");
+}
+
+#[test]
+fn a_hidden_live_channel_is_skipped_while_offline() {
+    let (mut rig, _feeds) = Rig::live_with("offline = \"hide\"");
+    let statuses = FakeStatuses::new();
+    rig.tv.set_statuses(Box::new(statuses.clone()));
+    let status = |live| LiveStatus {
+        live,
+        ..LiveStatus::default()
+    };
+    hour_everywhere(&mut rig);
+    rig.start();
+    rig.go_live(T);
+    assert_eq!(rig.tv.channel(), Some(3));
+
+    // Before the first check it is listed.
+    rig.press(Key::Previous, T + 5_000);
+    assert_eq!(rig.tv.channel(), Some(9));
+    statuses.set(9, status(false));
+    rig.step(T + 6_000);
+    rig.press(Key::Previous, T + 7_000);
+    assert_eq!(rig.tv.channel(), Some(7));
+    rig.press(Key::Next, T + 8_000);
+    assert_eq!(rig.tv.channel(), Some(3));
+    rig.press(Key::Previous, T + 9_000);
+    assert_eq!(rig.tv.channel(), Some(7));
+
+    // Its number still tunes it, and Up from it goes on.
+    rig.tv.tune(9);
+    rig.press(Key::Next, T + 10_000);
+    assert_eq!(rig.tv.channel(), Some(3));
+
+    // Going live while the guide is open lists it once the guide closes.
+    rig.press(Key::Previous, T + 11_000);
+    rig.press(Key::Guide, T + 12_000);
+    statuses.set(9, status(true));
+    rig.step(T + 13_000);
+    rig.press(Key::Guide, T + 14_000);
+    rig.press(Key::Next, T + 16_000);
+    assert_eq!(rig.tv.channel(), Some(9));
 }

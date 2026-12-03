@@ -8,8 +8,8 @@ use super::breaks::cut_points;
 use super::*;
 use crate::clips::{Clip, Pool as ClipPool};
 use crate::config::{
-    Block, Breaks, Channel, ClipKind, Day, Interlude, Lineup, Mode, Plan, PoolUse, Rotation,
-    Source, Tz, WeightedPool, WeightedSource,
+    Block, Breaks, Channel, ClipKind, Day, Interlude, Lineup, Mode, Offline, Plan, PoolUse,
+    Rotation, Source, Tz, WeightedPool, WeightedSource,
 };
 use crate::library::{
     Chapter, FakeMediaSource, LibraryChanges, MediaId, MediaItem, MediaKind, Plays, resolve_pool,
@@ -543,6 +543,7 @@ fn a_live_channel_gets_no_events() {
     channel.plan = Plan::Live {
         url: "https://twitch.tv/lofigirl".into(),
         quality: "best".into(),
+        offline: Offline::Card,
     };
 
     let now = at(2026, 12, 3, 20, 0);
