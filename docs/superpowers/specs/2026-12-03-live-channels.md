@@ -80,7 +80,7 @@ streamlink 7.3.0 from Debian 13's apt, installed on the Pi for this spike. MPV 0
 
 MPV used the hardware decoder (`v4l2m2m`) at 37% of one core; streamlink used about 10%. `streamlink --json` told the offline channels from the live one in one call each.
 
-Not measured: a 60 fps stream, the real display output (`--vo=gpu`), and what the screen does during a Twitch ad (with ad segments dropped, the picture is expected to freeze).
+Not measured: a 60 fps stream, the real display output (`--vo=gpu`), and what the screen does during a Twitch ad (with ad segments dropped, the picture is expected to freeze). streamlink's server does take a second connection after the first closes, which the ad break card relies on.
 
 ## Steps
 
@@ -95,4 +95,4 @@ Each step is one pull request.
 - ~~Hide a live channel while it is offline~~: built as `offline = "hide"`.
 - Play the channel's recent VODs while it is offline. Listing them needs the Twitch API or `yt-dlp`.
 - A Twitch OAuth token for subscribers and Turbo (no ads). It goes in a streamlink config file with mode 600, never on a command line.
-- A slate during Twitch ads in place of a frozen picture.
+- ~~A slate during Twitch ads in place of a frozen picture~~: built as the WE'LL BE RIGHT BACK card. Not yet seen during a real ad: none came up in 4 minutes on two live channels on 2026-12-03, so it follows streamlink 7.3.0's twitch plugin source.

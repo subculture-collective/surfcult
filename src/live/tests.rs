@@ -30,6 +30,22 @@ fn lines_say_where_the_feed_is() {
 }
 
 #[test]
+fn a_line_may_report_an_ad_break() {
+    assert_eq!(
+        parse_break("[plugins.twitch][info] Detected advertisement break of 90 seconds"),
+        Some(90)
+    );
+    assert_eq!(
+        parse_break("[plugins.twitch][info] Detected advertisement break of 1 second"),
+        Some(1)
+    );
+    assert_eq!(
+        parse_break("[plugins.twitch][info] Will skip ad segments"),
+        None
+    );
+}
+
+#[test]
 fn the_arguments_serve_the_stream_on_a_local_port() {
     assert_eq!(
         arguments("https://twitch.tv/x", "720p,best").join(" "),
@@ -79,6 +95,7 @@ fn a_live_channel_is_served_until_the_feed_stops() {
         dir.path(),
         "echo '[cli][info] Starting server, access with one of:'\n\
          echo '[cli][info]  http://127.0.0.1:39011/'\n\
+         echo '[plugins.twitch][info] Detected advertisement break of 30 seconds'\n\
          exec sleep 30",
     );
     let mut feeds = StreamlinkFeeds::new(binary);
@@ -90,6 +107,16 @@ fn a_live_channel_is_served_until_the_feed_stops() {
     );
     let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
     assert!(args.ends_with("60\nhttps://twitch.tv/x\nbest\n"), "{args}");
+
+    // The break comes on the line after the URL.
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut ad_break = feeds.take_break();
+    while ad_break.is_none() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+        ad_break = feeds.take_break();
+    }
+    assert_eq!(ad_break, Some(30));
+    assert_eq!(feeds.take_break(), None);
 
     // Watching the same channel again keeps the process.
     feeds.watch(40, "https://twitch.tv/x", "best");

@@ -13,6 +13,8 @@
 //! offline     the OFF AIR card; the stream plays when the feed goes live
 //! ended       the stream ended or failed: the OFF AIR card and a new feed
 //! failed feed the OFF AIR card; a new feed after RETRY_MS
+//! ad break   the WE'LL BE RIGHT BACK card for the break's length, then the tune-in
+//!            clip and the stream again
 //! ```
 //!
 //! A new feed after a stream ends finds the channel offline or live again,
@@ -26,6 +28,11 @@ use crate::tuner::Tuner;
 /// How long after a feed failed a new one starts.
 pub(super) const RETRY_MS: i64 = 60_000;
 
+/// How long after the stream comes back from an ad break another break is
+/// ignored. Opening the stream again may report the same break, which is
+/// still in Twitch's playlist.
+pub(super) const BREAK_GRACE_MS: i64 = 30_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// Static, while the feed finds the stream.
@@ -36,6 +43,8 @@ enum Phase {
     Playing,
     /// The OFF AIR card.
     OffAir,
+    /// The ad break card, until the stream plays again at this time.
+    AdBreak { until_ms: i64 },
 }
 
 pub(super) struct Live {
@@ -47,6 +56,10 @@ pub(super) struct Live {
     retry_ms: Option<i64>,
     /// The last failure logged, so a feed that keeps failing logs once.
     logged: Option<String>,
+    /// The stream last played, to play again after an ad break.
+    stream: Option<Stream>,
+    /// When the stream last came back from an ad break.
+    resumed_ms: Option<i64>,
 }
 
 impl Live {
@@ -67,6 +80,8 @@ impl Live {
             phase: Phase::Static,
             retry_ms: None,
             logged: None,
+            stream: None,
+            resumed_ms: None,
         }
     }
 
@@ -87,6 +102,27 @@ impl Live {
         if self.retry_ms.is_some_and(|at| now_ms >= at) {
             self.retry_ms = None;
             self.restart(feeds);
+        }
+        // A break counts only while the stream is on its way or on screen.
+        if let Some(seconds) = feeds.take_break()
+            && matches!(self.phase, Phase::Starting | Phase::Playing)
+            && self
+                .resumed_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) >= BREAK_GRACE_MS)
+        {
+            show(self.channel, tuner.player_mut().show_slate(Slate::AdBreak));
+            self.phase = Phase::AdBreak {
+                until_ms: now_ms.saturating_add(i64::from(seconds) * 1_000),
+            };
+            return false;
+        }
+        if let Phase::AdBreak { until_ms } = self.phase
+            && now_ms >= until_ms
+            && let Some(stream) = self.stream.clone()
+        {
+            self.resumed_ms = Some(now_ms);
+            self.play(&stream, tuner, live_start_ms);
+            return false;
         }
         match (self.phase, feeds.poll()) {
             (Phase::Static | Phase::OffAir, Feed::Live(stream)) => {
@@ -147,6 +183,7 @@ impl Live {
     }
 
     fn play<P: Player>(&mut self, stream: &Stream, tuner: &mut Tuner<P>, live_start_ms: u64) {
+        self.stream = Some(stream.clone());
         let clip = tuner.tune_in_clip(live_start_ms).map(|c| c.path.clone());
         let media = MediaId::new(format!("live-{}", self.channel));
         let player = tuner.player_mut();
