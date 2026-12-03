@@ -537,6 +537,27 @@ fn extend_fixed(
 }
 
 #[test]
+fn a_live_channel_gets_no_events() {
+    let mut store = setup();
+    let mut channel = channel(40, Mode::Sequential);
+    channel.plan = Plan::Live {
+        url: "https://twitch.tv/lofigirl".into(),
+        quality: "best".into(),
+    };
+
+    let now = at(2026, 12, 3, 20, 0);
+    let result = extend_fixed(&mut store, &channel, &pool(&["a"]), &[], now, true).unwrap();
+
+    assert!(matches!(result, Extended::Generated { written: 0, .. }));
+    assert!(
+        store
+            .events_between(40, i64::MIN, i64::MAX)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn nothing_is_generated_while_the_clock_is_not_trusted() {
     let items = pool(&["a", "b"]);
     let mut store = setup();

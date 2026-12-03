@@ -240,6 +240,12 @@ pub(super) fn fill(
             };
             generate_blocks(&layout, &resume, from_ms, horizon_ms)?
         }
+        // A live channel plays its stream, so it has no events.
+        Plan::Live { .. } => Generated {
+            events: Vec::new(),
+            cursor: None,
+            notes: Vec::new(),
+        },
     };
     Ok(generated)
 }

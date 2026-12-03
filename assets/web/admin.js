@@ -261,7 +261,7 @@ async function loadChannels() {
 }
 
 function channelsView({ channels, now_ms: now, guide, tv }) {
-  const modes = { sequential: "In order", shuffle: "Shuffle", weighted: "Weighted", blocks: "Blocks" };
+  const modes = { sequential: "In order", shuffle: "Shuffle", weighted: "Weighted", blocks: "Blocks", live: "Live" };
   const body = channels.map((channel) => {
     const cells = guide.find((c) => c.number === channel.number)?.cells ?? [];
     const cell = onAt(cells, now);

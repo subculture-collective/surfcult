@@ -120,8 +120,8 @@ pub struct SignOff {
     pub clip: Option<String>,
 }
 
-/// What a channel plays: one source in one mode, or time-of-day blocks that
-/// each have their own.
+/// What a channel plays: one source in one mode, time-of-day blocks that
+/// each have their own, or a livestream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
     Fixed {
@@ -135,7 +135,19 @@ pub enum Plan {
         blocks: Vec<Block>,
         default: Option<Lineup>,
     },
+    /// A livestream that streamlink opens, such as a Twitch channel. It has
+    /// no schedule: the channel shows the stream while it is live.
+    Live {
+        /// An `http` or `https` URL.
+        url: String,
+        /// streamlink's list of stream names, best first, such as
+        /// `1080p,720p,best` ([`DEFAULT_LIVE_QUALITY`] when not set).
+        quality: String,
+    },
 }
+
+/// A live channel's `quality` when it is not set.
+pub const DEFAULT_LIVE_QUALITY: &str = "best";
 
 impl Plan {
     /// The distinct sources the plan plays, in config order: the ones the
@@ -149,6 +161,7 @@ impl Plan {
                 .chain(default.iter().flat_map(|lineup| &lineup.sources))
                 .map(|entry| &entry.source)
                 .collect(),
+            Self::Live { .. } => Vec::new(),
         };
         let mut distinct: Vec<&Source> = Vec::new();
         for source in all {

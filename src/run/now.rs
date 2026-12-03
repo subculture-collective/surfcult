@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use crate::config::{Config, Tz};
+use crate::config::{Config, Plan, Tz};
 use crate::guide::{self, Window};
 use crate::overlay::{clock, program_title};
 use crate::schedule::HORIZON_MS;
@@ -22,7 +22,10 @@ pub fn now_lines(config: &Config, store: &Store, now_ms: i64) -> Vec<String> {
         .channels
         .iter()
         .map(|channel| {
-            let what = on_now(channel.number, store, now_ms, config.timezone);
+            let what = match &channel.plan {
+                Plan::Live { url, .. } => format!("live {url}"),
+                _ => on_now(channel.number, store, now_ms, config.timezone),
+            };
             format!("{:>4}  {}  {what}", channel.number, channel.name)
         })
         .collect()
@@ -40,6 +43,10 @@ pub fn day_lines(config: &Config, store: &Store, now_ms: i64) -> Vec<String> {
     let mut lines = Vec::new();
     for channel in &config.channels {
         lines.push(format!("{:>4}  {}", channel.number, channel.name));
+        if let Plan::Live { url, .. } = &channel.plan {
+            lines.push(format!("      live {url}"));
+            continue;
+        }
         match guide::build(store, store, &[channel.number], window) {
             Ok(rows) => {
                 let cells = rows.first().map_or(&[][..], |row| &row.cells[..]);
@@ -179,6 +186,10 @@ mod tests {
             name = "EMPTY"
             source = { jellyfin_library = "Movies" }
             mode = "sequential"
+            [[channel]]
+            number = 40
+            name = "LOFI"
+            live = "https://twitch.tv/lofigirl"
             "#,
         )
         .unwrap();
@@ -241,6 +252,7 @@ mod tests {
                 "   4  MOVIES  off the air until 23:00",
                 "   5  ADS  break ad.mp4  19:14-19:15  at 0:00:30",
                 "   6  EMPTY  nothing scheduled",
+                "  40  LOFI  live https://twitch.tv/lofigirl",
             ]
         );
     }
@@ -260,6 +272,10 @@ mod tests {
             name = "EMPTY"
             source = { jellyfin_library = "Movies" }
             mode = "sequential"
+            [[channel]]
+            number = 40
+            name = "LOFI"
+            live = "https://twitch.tv/lofigirl"
             "#,
         )
         .unwrap();
@@ -307,6 +323,8 @@ mod tests {
                 "      20:00-20:22  UNKNOWN PROGRAM",
                 "   6  EMPTY",
                 "      nothing scheduled",
+                "  40  LOFI",
+                "      live https://twitch.tv/lofigirl",
             ]
         );
     }

@@ -120,6 +120,17 @@ between = { pool = "bumps" }
 #   { jellyfin_genre = "Ambient" },
 # ]
 
+# A live channel plays a livestream that streamlink can open, such as a Twitch
+# channel, in place of a schedule (issue #130). It takes `live` and an optional
+# `quality`, streamlink's stream names best first ("best" when left out), and
+# none of source, sources, mode, blocks, grid, breaks, between, filler,
+# sign_off or picture. Until playback lands it shows the stand-by card.
+# [[channel]]
+# number = 40
+# name = "LOFI"
+# live = "https://twitch.tv/lofigirl"
+# quality = "1080p,720p,best"
+
 # Display filters (optional). The defaults are shown.
 #   filters          on everything on screen: programs, clips, static and the
 #                    stand-by card

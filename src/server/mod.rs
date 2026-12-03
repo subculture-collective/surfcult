@@ -194,7 +194,7 @@ struct ChannelsBody {
 struct ChannelBody {
     number: u32,
     name: String,
-    /// `sequential`, `shuffle`, `weighted` or `blocks`.
+    /// `sequential`, `shuffle`, `weighted`, `blocks` or `live`.
     mode: String,
     grid_ms: Option<u64>,
 }
@@ -210,6 +210,7 @@ async fn channels(State(state): State<AppState>) -> Json<ChannelsBody> {
             mode: match &channel.plan {
                 Plan::Fixed { mode, .. } => mode_name(*mode),
                 Plan::Blocks { .. } => "blocks",
+                Plan::Live { .. } => "live",
             }
             .to_string(),
             grid_ms: channel
