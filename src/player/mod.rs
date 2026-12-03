@@ -93,6 +93,8 @@ pub enum Slate {
     ClockNotSet,
     /// A live channel's stream is not live.
     OffAir,
+    /// A live channel's stream is in an ad break, whose segments are dropped.
+    AdBreak,
 }
 
 impl Slate {
@@ -102,6 +104,7 @@ impl Slate {
             Self::TechnicalDifficulties => "TECHNICAL DIFFICULTIES",
             Self::ClockNotSet => "SETTING THE CLOCK",
             Self::OffAir => "OFF AIR",
+            Self::AdBreak => "WE'LL BE RIGHT BACK",
         }
     }
 }

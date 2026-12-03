@@ -18,7 +18,10 @@
 //! `http://127.0.0.1:<port>/`; the player plays that URL. For an offline
 //! channel it prints `Waiting for streams` and checks again every 60
 //! seconds, so going live needs no new process. It refreshes Twitch's
-//! playlist token and drops ad segments itself.
+//! playlist token and drops ad segments itself, logging
+//! `Detected advertisement break of N seconds` when a break starts
+//! ([`LiveFeeds::take_break`]). The server keeps running when its client
+//! goes, so the player can open the URL again.
 
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
@@ -60,6 +63,11 @@ pub trait LiveFeeds {
 
     /// Stops the watched feed, if any.
     fn stop(&mut self);
+
+    /// The length in seconds of an ad break the watched feed found since
+    /// the last call. Its segments are dropped, so the stream would freeze
+    /// for about that long.
+    fn take_break(&mut self) -> Option<u32>;
 }
 
 /// [`LiveFeeds`] that runs streamlink, one process for the watched channel.
@@ -71,7 +79,14 @@ pub struct StreamlinkFeeds {
 struct Running {
     channel: u32,
     child: Option<Child>,
-    feed: Arc<Mutex<Feed>>,
+    feed: Arc<Mutex<Watched>>,
+}
+
+/// What a feed's output said so far.
+struct Watched {
+    feed: Feed,
+    /// An ad break not yet taken, in seconds.
+    ad_break: Option<u32>,
 }
 
 impl StreamlinkFeeds {
@@ -90,7 +105,10 @@ impl LiveFeeds for StreamlinkFeeds {
             return;
         }
         self.stop();
-        let feed = Arc::new(Mutex::new(Feed::Starting));
+        let feed = Arc::new(Mutex::new(Watched {
+            feed: Feed::Starting,
+            ad_break: None,
+        }));
         let spawned = Command::new(&self.binary)
             .args(arguments(url, quality))
             .stdin(Stdio::null())
@@ -110,7 +128,7 @@ impl LiveFeeds for StreamlinkFeeds {
                 Some(child)
             }
             Err(e) => {
-                *lock(&feed) = Feed::Failed(format!("cannot start {}: {e}", self.binary));
+                lock(&feed).feed = Feed::Failed(format!("cannot start {}: {e}", self.binary));
                 None
             }
         };
@@ -123,7 +141,7 @@ impl LiveFeeds for StreamlinkFeeds {
 
     fn poll(&mut self) -> Feed {
         match &self.running {
-            Some(running) => lock(&running.feed).clone(),
+            Some(running) => lock(&running.feed).feed.clone(),
             None => Feed::Failed("no live channel is watched".into()),
         }
     }
@@ -134,6 +152,12 @@ impl LiveFeeds for StreamlinkFeeds {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    fn take_break(&mut self) -> Option<u32> {
+        self.running
+            .as_ref()
+            .and_then(|running| lock(&running.feed).ad_break.take())
     }
 }
 
@@ -169,7 +193,7 @@ fn arguments(url: &str, quality: &str) -> Vec<String> {
 /// Reads `pipe` line by line on its own thread and moves `feed` on. The last
 /// of the process's pipes to close marks a feed that had not failed as
 /// exited.
-fn follow(pipe: impl Read + Send + 'static, feed: Arc<Mutex<Feed>>, open: Arc<AtomicUsize>) {
+fn follow(pipe: impl Read + Send + 'static, feed: Arc<Mutex<Watched>>, open: Arc<AtomicUsize>) {
     let shared = feed.clone();
     let spawned = thread::Builder::new()
         .name("surfcult-streamlink".into())
@@ -177,22 +201,24 @@ fn follow(pipe: impl Read + Send + 'static, feed: Arc<Mutex<Feed>>, open: Arc<At
             let feed = shared;
             for line in BufReader::new(pipe).lines() {
                 let Ok(line) = line else { break };
-                if let Some(next) = parse_line(&line) {
-                    let mut feed = lock(&feed);
-                    if !matches!(*feed, Feed::Failed(_)) {
-                        *feed = next;
+                if let Some(seconds) = parse_break(&line) {
+                    lock(&feed).ad_break = Some(seconds);
+                } else if let Some(next) = parse_line(&line) {
+                    let mut watched = lock(&feed);
+                    if !matches!(watched.feed, Feed::Failed(_)) {
+                        watched.feed = next;
                     }
                 }
             }
             if open.fetch_sub(1, Ordering::SeqCst) == 1 {
-                let mut feed = lock(&feed);
-                if !matches!(*feed, Feed::Failed(_)) {
-                    *feed = Feed::Failed("streamlink exited".into());
+                let mut watched = lock(&feed);
+                if !matches!(watched.feed, Feed::Failed(_)) {
+                    watched.feed = Feed::Failed("streamlink exited".into());
                 }
             }
         });
     if let Err(e) = spawned {
-        *lock(&feed) = Feed::Failed(format!("cannot read streamlink's output: {e}"));
+        lock(&feed).feed = Feed::Failed(format!("cannot read streamlink's output: {e}"));
     }
 }
 
@@ -209,7 +235,14 @@ fn parse_line(line: &str) -> Option<Feed> {
         .map(|why| Feed::Failed(why.trim().to_string()))
 }
 
-fn lock(feed: &Mutex<Feed>) -> std::sync::MutexGuard<'_, Feed> {
+/// The length in seconds of the ad break a line of streamlink's output
+/// reports, if it reports one.
+fn parse_break(line: &str) -> Option<u32> {
+    let (_, rest) = line.split_once("Detected advertisement break of ")?;
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+fn lock(feed: &Mutex<Watched>) -> std::sync::MutexGuard<'_, Watched> {
     feed.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -226,6 +259,7 @@ pub struct FakeFeeds {
 struct FakeState {
     watching: Option<u32>,
     feed: Option<Feed>,
+    ad_break: Option<u32>,
     calls: Vec<FeedCall>,
 }
 
@@ -249,6 +283,11 @@ impl FakeFeeds {
     /// [`LiveFeeds::watch`] starts it at [`Feed::Starting`] again.
     pub fn set(&self, feed: Feed) {
         self.state.lock().unwrap().feed = Some(feed);
+    }
+
+    /// Reports an ad break of `seconds` on the watched feed.
+    pub fn set_break(&self, seconds: u32) {
+        self.state.lock().unwrap().ad_break = Some(seconds);
     }
 
     /// The calls since the last call to this.
@@ -289,7 +328,12 @@ impl LiveFeeds for FakeFeeds {
         let mut state = self.state.lock().unwrap();
         state.watching = None;
         state.feed = None;
+        state.ad_break = None;
         state.calls.push(FeedCall::Stop);
+    }
+
+    fn take_break(&mut self) -> Option<u32> {
+        self.state.lock().unwrap().ad_break.take()
     }
 }
 

@@ -2655,6 +2655,45 @@ fn a_failed_feed_shows_off_air_and_is_tried_again_a_minute_later() {
 }
 
 #[test]
+fn an_ad_break_shows_a_card_for_its_length_then_the_stream_again() {
+    let (mut rig, feeds) = on_live_nine();
+    feeds.set(live_stream());
+    rig.step(T + 6_000);
+    rig.fake().clip_ended();
+    rig.fake().program_started(0);
+    rig.step(T + 8_000);
+    rig.take();
+
+    feeds.set_break(90);
+    rig.step(T + 10_000);
+    assert_eq!(rig.take(), [Command::ShowSlate(Slate::AdBreak)]);
+    // The program the card replaced ending changes nothing.
+    rig.fake().program_ended();
+    rig.step(T + 99_999);
+    let commands = rig.take();
+    assert!(
+        commands.iter().all(|c| *c == Command::ClearBanner),
+        "{commands:?}"
+    );
+    rig.step(T + 100_000);
+    assert!(tune_clip_then_live(&rig.take()));
+
+    // The same break reported again on the new connection is ignored.
+    feeds.set_break(90);
+    rig.step(T + 100_000 + live::BREAK_GRACE_MS - 1);
+    assert!(!rig.take().contains(&Command::ShowSlate(Slate::AdBreak)));
+    rig.fake().clip_ended();
+    rig.fake().program_started(0);
+    feeds.set_break(30);
+    rig.step(T + 100_000 + live::BREAK_GRACE_MS);
+    let commands = rig.take();
+    assert!(
+        commands.contains(&Command::ShowSlate(Slate::AdBreak)),
+        "{commands:?}"
+    );
+}
+
+#[test]
 fn leaving_a_live_channel_stops_its_feed_and_a_restart_starts_a_new_one() {
     let (mut rig, feeds) = on_live_nine();
     feeds.set(live_stream());

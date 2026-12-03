@@ -286,6 +286,7 @@ A channel with `live` plays a livestream, such as a Twitch channel, and has no s
 - When the stream ends or fails (`PlayerEvent::ProgramEnded` or `Failed`), the card shows OFF AIR and a new feed starts, which finds the channel offline or live again.
 - A feed that fails (streamlink missing, an error, an exit) shows OFF AIR, is logged once and is started again a minute later.
 - A player restart shows static and starts a new feed, since the stream's server lost its client.
+- An ad break: streamlink drops Twitch's ad segments and logs `Detected advertisement break of N seconds` (`LiveFeeds::take_break`). Rather than a frozen picture, the stand-by card shows WE'LL BE RIGHT BACK (`Slate::AdBreak`) for N seconds; then the tune-in clip plays and the stream is opened again from the same local URL, which streamlink keeps serving. A break reported within 30 seconds of coming back (`live::BREAK_GRACE_MS`) is ignored, since the new connection may report the same break again. The card cuts in a few seconds early, as the player is behind the playlist by the live edge.
 
 What each live channel shows comes from `live::StatusWorker`, a thread named `surfcult-live-status` that runs `streamlink --json <url>` for every live channel at startup and every 5 minutes (`live::STATUS_EVERY`), and for a channel at once when the viewer tunes to it. A live answer gives the stream's title, author and category; `No playable streams` means offline; any other answer keeps what was known. Without live channels the thread does not start.
 
