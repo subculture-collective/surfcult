@@ -21,6 +21,9 @@ EnvironmentFile=/etc/surfcult/surfcult.env
 RuntimeDirectory=surfcult
 RuntimeDirectoryMode=0700
 Environment=XDG_RUNTIME_DIR=/run/surfcult
+# The TV sends remote keys only to a device that holds a CEC logical address, and nothing claims one
+# after a reboot. The kernel keeps the claim and takes it again when the TV comes back. "-": start without it.
+ExecStartPre=-/usr/bin/cec-ctl -d /dev/cec0 --playback --osd-name surfcult
 ExecStart=/opt/surfcult/current/surfcult run ${SURFCULT_CONFIG} ${SURFCULT_DB}
 Restart=always
 RestartSec=5
