@@ -19,7 +19,7 @@ surfcult schedule --day <channels.toml> <db>
    6  NEWS  nothing scheduled
 ```
 
-A program line has the title (`Series: Episode` for an episode, `Artist – Title` for a music video), the local start and end of the whole program, breaks included, and the live position in the media. A break, filler or ident line has the clip's file name, the event's times and the position in the clip. `off the air until` gives the start of the next stored event; `nothing scheduled` means the store has no event for the next seven days. `run` and `now` read the same clock, so `now` run at the moment the TV changes channel shows what the TV should be showing.
+A program line has the title (`Series: Episode` for an episode, `Artist – Title` for a music video), the local start and end of the whole program, breaks included, and the live position in the media. A break, filler or ident line has the clip's file name, the event's times and the position in the clip. `off the air until` gives the start of the next stored event; `nothing scheduled` means the store has no event for the next seven days. A live channel has no schedule, so both commands print `live` and its URL in place of its programs. `run` and `now` read the same clock, so `now` run at the moment the TV changes channel shows what the TV should be showing.
 
 `schedule --day` is read-only like `now`: it prints the stored schedule, never a new draw, and needs no Jellyfin. Each channel in the config gets its number and name, then one indented line per program that overlaps the next 24 hours, with the program's local start and end (breaks included, as in the guide) and its title, or `nothing scheduled`:
 

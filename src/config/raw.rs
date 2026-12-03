@@ -14,9 +14,9 @@ use crate::input::KeyMap;
 
 use super::duration::{parse_duration, parse_minute_of_day};
 use super::{
-    Between, Block, Breaks, Channel, ClipKind, Config, DEFAULT_TUNE_IN_POOL, Day, Display, Filter,
-    Interlude, InterstitialPool, Lineup, Mode, Picture, Plan, PoolUse, Problem, Rotation, SignOff,
-    Source, Tz, WeightedPool, WeightedSource,
+    Between, Block, Breaks, Channel, ClipKind, Config, DEFAULT_LIVE_QUALITY, DEFAULT_TUNE_IN_POOL,
+    Day, Display, Filter, Interlude, InterstitialPool, Lineup, Mode, Picture, Plan, PoolUse,
+    Problem, Rotation, SignOff, Source, Tz, WeightedPool, WeightedSource,
 };
 
 #[derive(Deserialize)]
@@ -48,7 +48,9 @@ struct RawChannel {
     name: String,
     source: Option<Source>,
     sources: Option<Vec<RawWeightedSource>>,
-    mode: String,
+    mode: Option<String>,
+    live: Option<String>,
+    quality: Option<String>,
     grid: Option<String>,
     breaks: Option<RawBreaks>,
     between: Option<RawBetween>,
@@ -435,6 +437,19 @@ impl RawChannel {
         }
 
         let plan = self.plan(i, problems);
+        if self.live.is_some() {
+            let set = [
+                ("grid", self.grid.is_some()),
+                ("breaks", self.breaks.is_some()),
+                ("between", self.between.is_some()),
+                ("filler", self.filler.is_some()),
+                ("sign_off", self.sign_off.is_some()),
+                ("picture", self.picture.is_some()),
+            ];
+            for (key, _) in set.iter().filter(|(_, set)| *set) {
+                problems.add(at(key), "not allowed on a live channel");
+            }
+        }
 
         let grid = self
             .grid
@@ -528,7 +543,17 @@ impl RawChannel {
 
     fn plan(&self, i: usize, problems: &mut Problems) -> Option<Plan> {
         let at = |key: &str| format!("channel[{i}].{key}");
-        if self.mode == "blocks" {
+        if let Some(url) = &self.live {
+            return self.live_plan(url, i, problems);
+        }
+        if self.quality.is_some() {
+            problems.add(at("quality"), "a quality needs live");
+        }
+        let Some(mode) = self.mode.as_deref() else {
+            problems.add(at("mode"), "missing; set a mode, or live for a livestream");
+            return None;
+        };
+        if mode == "blocks" {
             if self.source.is_some() {
                 problems.add(
                     at("source"),
@@ -573,7 +598,7 @@ impl RawChannel {
         if self.default.is_some() {
             problems.add(at("default"), "a default needs mode = \"blocks\"");
         }
-        let mode = parse_mode(&self.mode, &at("mode"), problems);
+        let mode = parse_mode(mode, &at("mode"), problems);
         let sources = check_lineup(
             &format!("channel[{i}]"),
             self.source.as_ref(),
@@ -584,6 +609,47 @@ impl RawChannel {
         Some(Plan::Fixed {
             sources,
             mode: mode?,
+        })
+    }
+
+    /// A live channel's plan: `url` and the optional `quality`, with none of
+    /// the keys that choose a schedule's sources.
+    fn live_plan(&self, url: &str, i: usize, problems: &mut Problems) -> Option<Plan> {
+        let at = |key: &str| format!("channel[{i}].{key}");
+        let set = [
+            ("source", self.source.is_some()),
+            ("sources", self.sources.is_some()),
+            ("mode", self.mode.is_some()),
+            ("block", !self.block.is_empty()),
+            ("default", self.default.is_some()),
+        ];
+        for (key, _) in set.iter().filter(|(_, set)| *set) {
+            problems.add(at(key), "not allowed with live");
+        }
+        let before = problems.0.len();
+        let address = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"));
+        if address.is_none_or(str::is_empty) || url.chars().any(char::is_whitespace) {
+            problems.add(at("live"), format!("{url:?} is not an http or https URL"));
+        }
+        // streamlink takes the quality as an argument, so only the characters
+        // of its stream names (such as `1080p60`, `audio_only`, `720p+`) and
+        // commas are allowed.
+        let quality = self.quality.as_deref().unwrap_or(DEFAULT_LIVE_QUALITY);
+        let name_char = |c: char| c.is_ascii_alphanumeric() || "_+,".contains(c);
+        if quality.is_empty() || !quality.chars().all(name_char) {
+            problems.add(
+                at("quality"),
+                format!("{quality:?} is not a list of stream names such as \"1080p,720p,best\""),
+            );
+        }
+        if problems.0.len() > before {
+            return None;
+        }
+        Some(Plan::Live {
+            url: url.to_string(),
+            quality: quality.to_string(),
         })
     }
 }

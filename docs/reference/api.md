@@ -28,7 +28,7 @@ Times are Unix epoch milliseconds. Errors come back as `{"error": "..."}`.
 {"channels": [{"number": 3, "name": "SATURDAY CARTOONS", "mode": "shuffle", "grid_ms": 1800000}]}
 ```
 
-`mode` is `sequential`, `shuffle`, `weighted` or `blocks`. `grid_ms` is `null` for a channel without a grid.
+`mode` is `sequential`, `shuffle`, `weighted`, `blocks` or `live`. `grid_ms` is `null` for a channel without a grid.
 
 ### `GET /schedule?channel=&from=&to=`
 

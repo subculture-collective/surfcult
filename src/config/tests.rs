@@ -1169,3 +1169,92 @@ fn an_unknown_picture_is_a_problem() {
         "unknown picture \"album\"; use cover or visualizer"
     );
 }
+
+#[test]
+fn a_live_channel_has_a_url_and_a_quality() {
+    let config = Config::parse(&with_channel(
+        "live = \"https://twitch.tv/lofigirl\"\nquality = \"1080p60,720p,best\"",
+    ))
+    .unwrap();
+    assert_eq!(
+        config.channels[0].plan,
+        Plan::Live {
+            url: "https://twitch.tv/lofigirl".into(),
+            quality: "1080p60,720p,best".into(),
+        }
+    );
+    assert!(config.channels[0].plan.sources().is_empty());
+
+    let config = Config::parse(&with_channel("live = \"http://example.com/live\"")).unwrap();
+    assert_eq!(
+        config.channels[0].plan,
+        Plan::Live {
+            url: "http://example.com/live".into(),
+            quality: DEFAULT_LIVE_QUALITY.into(),
+        }
+    );
+}
+
+#[test]
+fn a_live_channel_refuses_the_keys_of_a_schedule() {
+    assert_eq!(
+        fields(&with_channel(&format!(
+            "live = \"https://twitch.tv/x\"\n{PLAIN}\ngrid = \"30m\"\nfiller = \"ads\"\npicture = \"cover\""
+        ))),
+        [
+            "channel[0].source",
+            "channel[0].mode",
+            "channel[0].grid",
+            "channel[0].filler",
+            "channel[0].picture",
+        ]
+    );
+    assert_eq!(
+        fields(&with_channel(
+            "live = \"https://twitch.tv/x\"\nbreaks = { every = \"11m\", length = \"2m\", pool = \"ads\" }"
+        )),
+        ["channel[0].breaks"]
+    );
+}
+
+#[test]
+fn a_live_url_and_quality_are_checked() {
+    for url in [
+        "twitch.tv/x",
+        "https://",
+        "ftp://example.com",
+        "https://a b",
+    ] {
+        assert_eq!(
+            fields(&with_channel(&format!("live = {url:?}"))),
+            ["channel[0].live"],
+            "{url}"
+        );
+    }
+    for quality in ["", "--player=evil", "best worst"] {
+        assert_eq!(
+            fields(&with_channel(&format!(
+                "live = \"https://twitch.tv/x\"\nquality = {quality:?}"
+            ))),
+            ["channel[0].quality"],
+            "{quality}"
+        );
+    }
+}
+
+#[test]
+fn a_channel_needs_a_mode_or_live_and_a_quality_needs_live() {
+    let problems = problems(&with_channel("source = { jellyfin_library = \"Movies\" }"));
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].field, "channel[0].mode");
+    assert!(
+        problems[0].message.contains("live"),
+        "{}",
+        problems[0].message
+    );
+
+    assert_eq!(
+        fields(&with_channel(&format!("{PLAIN}\nquality = \"best\""))),
+        ["channel[0].quality"]
+    );
+}
