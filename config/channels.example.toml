@@ -124,12 +124,16 @@ between = { pool = "bumps" }
 # channel, in place of a schedule (issue #130). It takes `live` and an optional
 # `quality`, streamlink's stream names best first ("best" when left out), and
 # none of source, sources, mode, blocks, grid, breaks, between, filler,
-# sign_off or picture. It needs streamlink on the Pi; offline, it shows OFF AIR.
+# sign_off or picture. It needs streamlink on the Pi. While the stream is
+# offline it shows OFF AIR (`offline = "card"`, the default); with
+# `offline = "hide"`, Up, Down and the guide skip it, and its number still
+# tunes it.
 # [[channel]]
 # number = 40
 # name = "LOFI"
 # live = "https://twitch.tv/lofigirl"
 # quality = "1080p,720p,best"
+# offline = "hide"
 
 # Display filters (optional). The defaults are shown.
 #   filters          on everything on screen: programs, clips, static and the

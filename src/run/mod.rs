@@ -80,7 +80,7 @@ use menu::{CRT_SETTING, Menu, crt_name, next_crt};
 use watermark::Watermark;
 
 use crate::clips::{Clip, ClipLibrary};
-use crate::config::{Channel, Config, Picture, Plan};
+use crate::config::{Channel, Config, Offline, Picture, Plan};
 use crate::input::{Input, Key};
 use crate::jellyfin::{JellyfinError, SyncReport};
 use crate::library::profile::needs_transcode;
@@ -204,8 +204,13 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 /// The TV. See the module documentation.
 pub struct Tv<P, I> {
     config: Config,
-    /// Channel numbers in ascending order, for Up and Down.
+    /// Channel numbers in ascending order, for number entry.
     numbers: Vec<u32>,
+    /// `numbers` less the live channels hidden while offline, for Up, Down
+    /// and the guide. It changes only while the guide is closed.
+    listed: Vec<u32>,
+    /// Whether `listed` is due to be worked out again.
+    relist: bool,
     tuner: Tuner<P>,
     input: I,
     driver: Driver,
@@ -313,6 +318,8 @@ impl<P: Player, I: Input> Tv<P, I> {
         let upkeep = Box::new(Inline::new(&config));
         let mut tv = Self {
             config,
+            listed: numbers.clone(),
+            relist: false,
             numbers,
             tuner: Tuner::new(player, tune_in, settings.timing),
             input,
@@ -453,11 +460,21 @@ impl<P: Player, I: Input> Tv<P, I> {
             filler: filler(&self.config, &self.clips, self.channel),
         };
         self.driver.step(now_ms, &mut cx);
-        if self.statuses.changed()
-            && let Some(guide) = self.guide.as_mut()
-        {
-            // Redrawn with the new titles at once.
-            guide.drawn_for = None;
+        if self.statuses.changed() {
+            self.relist = true;
+            if let Some(guide) = self.guide.as_mut() {
+                // Redrawn with the new titles at once.
+                guide.drawn_for = None;
+            }
+        }
+        if self.relist && self.guide.is_none() {
+            self.relist = false;
+            self.listed = self
+                .numbers
+                .iter()
+                .copied()
+                .filter(|&n| !self.hidden(n))
+                .collect();
         }
         self.banner(now_ms, store);
         self.draw_guide(now_ms, store);
@@ -637,6 +654,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             }
         }
         self.config.channels = config.channels;
+        self.relist = true;
         self.forget_guide_listings();
         let channels = self.config.channels.clone();
         self.send_upkeep(Job::Reconfigure { channels, changed }, store);
@@ -706,19 +724,30 @@ impl<P: Player, I: Input> Tv<P, I> {
         }
     }
 
-    /// The channel after (or before) the current one, wrapping around.
+    /// The listed channel after (or before) the current one, wrapping
+    /// around. The current one need not be listed.
     fn neighbour(&self, up: bool) -> Option<u32> {
-        let count = self.numbers.len();
-        let at = self
-            .channel
-            .and_then(|c| self.numbers.iter().position(|&n| n == c));
-        let index = match (at, up) {
-            (_, _) if count == 0 => return None,
-            (None, _) => 0,
-            (Some(i), true) => (i + 1) % count,
-            (Some(i), false) => (i + count - 1) % count,
-        };
-        Some(self.numbers[index])
+        let listed = &self.listed;
+        match self.channel {
+            None => listed.first(),
+            Some(c) if up => listed.iter().find(|&&n| n > c).or(listed.first()),
+            Some(c) => listed.iter().rev().find(|&&n| n < c).or(listed.last()),
+        }
+        .copied()
+    }
+
+    /// Whether channel `number` is a live channel hidden while offline
+    /// that was offline when last checked.
+    fn hidden(&self, number: u32) -> bool {
+        self.channel_config(number).is_some_and(|c| {
+            matches!(
+                c.plan,
+                Plan::Live {
+                    offline: Offline::Hide,
+                    ..
+                }
+            )
+        }) && self.statuses.status(number).is_some_and(|s| !s.live)
     }
 
     fn tune(&mut self, channel: u32) {
@@ -743,7 +772,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             self.picture = picture;
         }
         match self.channel_config(channel).map(|c| c.plan.clone()) {
-            Some(Plan::Live { url, quality }) => {
+            Some(Plan::Live { url, quality, .. }) => {
                 self.tuner.cancel();
                 self.statuses.check(channel);
                 self.live = Some(Live::tune(
@@ -1017,7 +1046,7 @@ impl<P: Player, I: Input> Tv<P, I> {
     /// A key while the guide is open. Returns whether the guide used it;
     /// a key it does not use goes on to the usual handling.
     fn guide_key(&mut self, key: Key, now_ms: i64) -> bool {
-        let count = self.numbers.len();
+        let count = self.listed.len();
         // A key during the scroll only stops it.
         if self
             .guide
@@ -1043,7 +1072,7 @@ impl<P: Player, I: Input> Tv<P, I> {
                 let target = self
                     .guide
                     .as_ref()
-                    .and_then(|g| self.numbers.get(g.focus()).copied());
+                    .and_then(|g| self.listed.get(g.focus()).copied());
                 self.close_guide();
                 if let Some(target) = target
                     && Some(target) != self.channel
@@ -1077,14 +1106,15 @@ impl<P: Player, I: Input> Tv<P, I> {
     /// into the top-right quarter. The banner goes; the watermark hides
     /// while the guide is open.
     fn open_guide(&mut self, now_ms: i64) {
-        if self.numbers.is_empty() {
+        if self.listed.is_empty() {
             return;
         }
+        // The channel being watched, or the next listed one when it is hidden.
         let index = self
             .channel
-            .and_then(|c| self.numbers.iter().position(|&n| n == c))
+            .and_then(|c| self.listed.iter().position(|&n| n >= c))
             .unwrap_or(0);
-        self.guide = Some(Guide::new(index, self.numbers.len(), now_ms));
+        self.guide = Some(Guide::new(index, self.listed.len(), now_ms));
         let player = self.tuner.player_mut();
         if self.banner_until_ms.take().is_some()
             && let Err(e) = player.clear_banner()
@@ -1124,7 +1154,7 @@ impl<P: Player, I: Input> Tv<P, I> {
         };
         let timezone = self.config.timezone;
         let crt = self.settings.crt;
-        let top = guide.top_row(now_ms, self.numbers.len());
+        let top = guide.top_row(now_ms, self.listed.len());
         if guide.drawn_for != Some((guide.from(now_ms), guide.focus())) {
             self.draw_guide_layers(&mut guide, top, now_ms, store);
         } else if guide.shown_row.is_some_and(|shown| shown != top) {
@@ -1158,7 +1188,7 @@ impl<P: Player, I: Input> Tv<P, I> {
         let from = guide.from(now_ms);
         let focus = guide.focus();
         let channels: Vec<&Channel> = self
-            .numbers
+            .listed
             .iter()
             .filter_map(|n| self.config.channels.iter().find(|c| c.number == *n))
             .collect();

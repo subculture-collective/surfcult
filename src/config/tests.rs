@@ -1181,6 +1181,7 @@ fn a_live_channel_has_a_url_and_a_quality() {
         Plan::Live {
             url: "https://twitch.tv/lofigirl".into(),
             quality: "1080p60,720p,best".into(),
+            offline: Offline::Card,
         }
     );
     assert!(config.channels[0].plan.sources().is_empty());
@@ -1191,8 +1192,21 @@ fn a_live_channel_has_a_url_and_a_quality() {
         Plan::Live {
             url: "http://example.com/live".into(),
             quality: DEFAULT_LIVE_QUALITY.into(),
+            offline: Offline::Card,
         }
     );
+
+    let config = Config::parse(&with_channel(
+        "live = \"https://twitch.tv/x\"\noffline = \"hide\"",
+    ))
+    .unwrap();
+    assert!(matches!(
+        config.channels[0].plan,
+        Plan::Live {
+            offline: Offline::Hide,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -1231,6 +1245,12 @@ fn a_live_url_and_quality_are_checked() {
             "{url}"
         );
     }
+    assert_eq!(
+        fields(&with_channel(
+            "live = \"https://twitch.tv/x\"\noffline = \"vanish\""
+        )),
+        ["channel[0].offline"]
+    );
     for quality in ["", "--player=evil", "best worst"] {
         assert_eq!(
             fields(&with_channel(&format!(
@@ -1256,5 +1276,9 @@ fn a_channel_needs_a_mode_or_live_and_a_quality_needs_live() {
     assert_eq!(
         fields(&with_channel(&format!("{PLAIN}\nquality = \"best\""))),
         ["channel[0].quality"]
+    );
+    assert_eq!(
+        fields(&with_channel(&format!("{PLAIN}\noffline = \"hide\""))),
+        ["channel[0].offline"]
     );
 }

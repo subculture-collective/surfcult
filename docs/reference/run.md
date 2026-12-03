@@ -293,6 +293,8 @@ What each live channel shows comes from `live::StatusWorker`, a thread named `su
 - In the guide a live channel's row is one cell across the window (`overlay::live_title`): the title while it is live, `OFF AIR` while it is not, `LIVE` before the first answer. A new answer redraws an open guide.
 - The web admin and XMLTV do not ask streamlink; they list a live channel with no programs.
 
+A live channel with `offline = "hide"` is left out of Up, Down and the guide while its last answer said offline (`Tv::listed`); before the first answer it is listed. Its number still tunes it, to the OFF AIR card. The list is worked out again after each new answer, but not while the guide is open, so the guide's rows do not move under the viewer.
+
 ## Music channels
 
 A channel with `picture` plays songs ([jellyfin.md](jellyfin.md#channel-sources)). When the viewer tunes to a channel whose `picture` differs from the last one tuned, the loop tells the player (`Player::set_picture`), so its songs play without their embedded cover art or through the visualizer ([player.md](player.md#songs)). Tuning between video channels sends nothing.

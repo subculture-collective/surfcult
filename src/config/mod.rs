@@ -143,11 +143,23 @@ pub enum Plan {
         /// streamlink's list of stream names, best first, such as
         /// `1080p,720p,best` ([`DEFAULT_LIVE_QUALITY`] when not set).
         quality: String,
+        /// What the channel does while the stream is offline.
+        offline: Offline,
     },
 }
 
 /// A live channel's `quality` when it is not set.
 pub const DEFAULT_LIVE_QUALITY: &str = "best";
+
+/// What a live channel does while its stream is offline: the `offline` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Offline {
+    /// `card`: it shows the stand-by card with OFF AIR.
+    #[default]
+    Card,
+    /// `hide`: Up, Down and the guide skip it. Its number still tunes it.
+    Hide,
+}
 
 impl Plan {
     /// The distinct sources the plan plays, in config order: the ones the
