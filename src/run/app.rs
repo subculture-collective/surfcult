@@ -38,6 +38,7 @@ use crate::clips::{ClipLibrary, FfprobeProber};
 use crate::config::Config;
 use crate::input::{self, EvdevInput};
 use crate::jellyfin::{ApiKey, JellyfinClient, JellyfinConfig, SyncWorker};
+use crate::live::StreamlinkFeeds;
 use crate::paint::Crt;
 use crate::player::mpv::{MpvConfig, MpvPlayer};
 use crate::server::{self, Control, ServerSettings, TvStatus};
@@ -54,6 +55,8 @@ pub const CRT_ENV: &str = "SURFCULT_CRT";
 /// The environment variable that names MPV's audio device, such as
 /// `alsa/plughw:CARD=vc4hdmi1,DEV=0`. The default is the first HDMI port.
 pub const AUDIO_DEVICE_ENV: &str = "SURFCULT_AUDIO_DEVICE";
+/// The streamlink live channels run, when not `streamlink` on `PATH`.
+pub const STREAMLINK_ENV: &str = "SURFCULT_STREAMLINK";
 
 const DEFAULT_SYNC_MINUTES: u64 = 15;
 
@@ -142,6 +145,12 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
     );
     tv.set_covers(Box::new(covers));
     tv.set_upkeep(Box::new(upkeep));
+    if let Some(streamlink) = std::env::var(STREAMLINK_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        tv.set_feeds(Box::new(StreamlinkFeeds::new(streamlink)));
+    }
     tv.start(now_ms(), &mut store);
     while !stop.load(Ordering::Relaxed) && !tv.quit_requested() {
         let next_tick = Instant::now() + TICK;

@@ -347,7 +347,8 @@ fn a_program_can_replace_the_screen_and_a_clip_can_be_queued() {
             json!(["loadfile", "/clips/ad.mp4", "append", -1, {}]),
         ]
     );
-    // The program reports its start; the queued clip reports its end.
+    // The program reports its start and its end; the queued clip reports
+    // its end.
     fake.event(start_file(1));
     *fake.time_pos.lock().unwrap() = json!(61.2);
     fake.event(restart());
@@ -361,6 +362,7 @@ fn a_program_can_replace_the_screen_and_a_clip_can_be_queued() {
                 position_ms: 61_200,
                 duration_ms: 0,
             },
+            PlayerEvent::ProgramEnded,
             PlayerEvent::ClipEnded
         ]
     );
@@ -1401,6 +1403,7 @@ mod real {
         let events = wait_for(&mut player, 15, |e| *e == PlayerEvent::ClipEnded);
         let [
             PlayerEvent::ProgramStarted { position_ms, .. },
+            PlayerEvent::ProgramEnded,
             PlayerEvent::ClipEnded,
         ] = events[..]
         else {

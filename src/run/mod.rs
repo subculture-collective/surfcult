@@ -62,6 +62,7 @@ mod clock;
 mod covers;
 mod driver;
 mod guide;
+mod live;
 mod menu;
 mod now;
 mod streams;
@@ -74,15 +75,17 @@ use std::collections::{HashMap, HashSet};
 use std::thread::{self, JoinHandle};
 
 use guide::{Guide, clock_with_seconds};
+use live::Live;
 use menu::{CRT_SETTING, Menu, crt_name, next_crt};
 use watermark::Watermark;
 
 use crate::clips::{Clip, ClipLibrary};
-use crate::config::{Channel, Config, Picture};
+use crate::config::{Channel, Config, Picture, Plan};
 use crate::input::{Input, Key};
 use crate::jellyfin::{JellyfinError, SyncReport};
 use crate::library::profile::needs_transcode;
 use crate::library::{MediaId, MediaSource};
+use crate::live::{LiveFeeds, StreamlinkFeeds};
 use crate::overlay::{self, DEFAULT_BANNER_MS};
 use crate::paint::now_playing::NowPlaying;
 use crate::paint::watermark::Form;
@@ -123,6 +126,10 @@ pub struct Settings {
 /// The overlay layer a music channel's picture is drawn in: the cover card,
 /// or the now-playing line over the visualizer. It is under every other.
 pub const PICTURE_LAYER: u8 = 0;
+
+/// The streamlink a live channel runs when `SURFCULT_STREAMLINK` does not
+/// name another, found on `PATH`.
+pub const DEFAULT_STREAMLINK: &str = "streamlink";
 /// At most this many covers are kept; past it the ones not wanted are
 /// dropped.
 const KEPT_COVERS: usize = 16;
@@ -204,6 +211,11 @@ pub struct Tv<P, I> {
     driver: Driver,
     clips: ClipLibrary,
     streams: Box<dyn Streams>,
+    /// The feed of the tuned live channel: streamlink on `PATH` unless
+    /// [`set_feeds`](Self::set_feeds) gave another.
+    feeds: Box<dyn LiveFeeds>,
+    /// The tuned channel's screen while it is a live channel.
+    live: Option<Live>,
     clock_trusted: Box<dyn FnMut() -> bool>,
     settings: Settings,
     channel: Option<u32>,
@@ -304,6 +316,8 @@ impl<P: Player, I: Input> Tv<P, I> {
             driver: Driver::new(settings.timing),
             clips,
             streams,
+            feeds: Box::new(StreamlinkFeeds::new(DEFAULT_STREAMLINK)),
+            live: None,
             clock_trusted,
             settings,
             channel: None,
@@ -342,6 +356,12 @@ impl<P: Player, I: Input> Tv<P, I> {
     /// the card shows the surfcult mark in place of a cover.
     pub fn set_covers(&mut self, covers: Box<dyn Covers>) {
         self.covers = Some(covers);
+    }
+
+    /// Opens live channels' streams with `feeds` in place of streamlink on
+    /// `PATH`.
+    pub fn set_feeds(&mut self, feeds: Box<dyn LiveFeeds>) {
+        self.feeds = feeds;
     }
 
     /// Runs schedule upkeep with `upkeep`, such as an
@@ -405,6 +425,16 @@ impl<P: Player, I: Input> Tv<P, I> {
         }
         self.pump(now_ms, store);
         self.settle(now_ms, store);
+        if let Some(live) = &mut self.live
+            && live.step(
+                now_ms,
+                self.feeds.as_mut(),
+                &mut self.tuner,
+                self.settings.timing.live_start_ms,
+            )
+        {
+            self.land_live(now_ms);
+        }
         let mut cx = Context {
             player: self.tuner.player_mut(),
             store,
@@ -538,6 +568,8 @@ impl<P: Player, I: Input> Tv<P, I> {
     /// ends MPV.
     pub fn shut_down(&mut self) {
         self.streams.stop_all();
+        self.feeds.stop();
+        self.live = None;
         if let Err(e) = self.tuner.stop() {
             eprintln!("surfcult: cannot stop the player: {e}");
         }
@@ -639,7 +671,7 @@ impl<P: Player, I: Input> Tv<P, I> {
                     self.tune(target);
                 }
             }
-            Key::Banner => self.banner_pending = self.driver.following(),
+            Key::Banner => self.banner_pending = self.driver.following() || self.live.is_some(),
             Key::Quit => self.quit = true,
             Key::Guide => self.open_guide(now_ms),
             // Not used yet: the menu and the volume come later.
@@ -676,6 +708,9 @@ impl<P: Player, I: Input> Tv<P, I> {
     fn tune(&mut self, channel: u32) {
         self.neighbours_due_ms = None;
         self.streams.stop_all();
+        if self.live.take().is_some() {
+            self.feeds.stop();
+        }
         self.driver.leave();
         self.banner_pending = false;
         // Static replaces the screen, and the banner with it.
@@ -691,7 +726,26 @@ impl<P: Player, I: Input> Tv<P, I> {
             }
             self.picture = picture;
         }
-        self.tuner.tune(channel);
+        match self.channel_config(channel).map(|c| c.plan.clone()) {
+            Some(Plan::Live { url, quality }) => {
+                self.tuner.cancel();
+                self.live = Some(Live::tune(
+                    channel,
+                    &url,
+                    &quality,
+                    self.feeds.as_mut(),
+                    self.tuner.player_mut(),
+                ));
+            }
+            _ => self.tuner.tune(channel),
+        }
+    }
+
+    /// The live channel on screen landed: on its stream, or on the OFF AIR
+    /// card. Shows the banner.
+    fn land_live(&mut self, now_ms: i64) {
+        self.settled_ms = now_ms;
+        self.banner_pending = true;
     }
 
     /// Hands the player's events to the tuner and the driver, then ticks the
@@ -737,8 +791,14 @@ impl<P: Player, I: Input> Tv<P, I> {
                 }
                 _ => {}
             }
+            if let Some(live) = &mut self.live
+                && live.event(event, self.feeds.as_mut(), self.tuner.player_mut())
+            {
+                self.land_live(now_ms);
+            }
             self.tuner.handle(event, now_ms);
             if event == PlayerEvent::Restarted
+                && self.live.is_none()
                 && *self.tuner.state() == State::Idle
                 && let Err(e) = self.tuner.player_mut().show_standby()
             {

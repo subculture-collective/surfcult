@@ -120,7 +120,7 @@ Each line has the channel, the program on now, its start and end, and the positi
 From a fresh Raspberry Pi OS Lite image (Debian 13, 64-bit) to a working TV:
 
 1. Flash the image, set the user `patrick` with the operator's key, and boot. See [The device](#the-device) and [Reach it](#reach-it).
-2. Install the packages in [What is installed](#what-is-installed): `sudo apt-get install mpv ffmpeg cec-utils socat jq` (and `git` to fetch this repository). Add `patrick` to the groups `video`, `render` and `input` (`audio` is already there): `sudo usermod -aG video,render,input patrick`. Log in again.
+2. Install the packages in [What is installed](#what-is-installed): `sudo apt-get install mpv ffmpeg cec-utils socat jq streamlink` (`streamlink` for live channels, and `git` to fetch this repository). Add `patrick` to the groups `video`, `render` and `input` (`audio` is already there): `sudo usermod -aG video,render,input patrick`. Log in again.
 3. Put the Jellyfin key in a file only `patrick` can read, for example `~/spike/.jf-key` with mode 600. See [Play from Jellyfin](#play-from-jellyfin).
 4. Put `channels.toml` and the clip pools in `~/surfcult/` and check it with `surfcult check-config` (see [Run the TV](#run-the-tv)). The service needs the binary, so do step 5 first if the updater is not yet running.
 5. Install the service and the updater from a checkout of this repository: `cd deploy/pi && sudo ./install.sh`. Add the updater's token as described in [Updates](#updates-the-pi-pulls-the-newest-main-build), then `sudo systemctl start surfcult-updater` to fetch the first build.

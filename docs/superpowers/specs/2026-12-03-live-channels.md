@@ -42,15 +42,18 @@ A new module, `src/live/`, holds a `LiveFeeds` trait shaped like `player::Stream
 
 `StreamlinkFeeds` is the real adapter: it reads the process's output on a thread. `FakeFeeds` runs on the tests' `VirtualClock`. The streamlink binary comes from `SURFCULT_STREAMLINK`, default `streamlink` on `PATH`.
 
-### Tuner and driver
+### The screen
 
-- **Tune:** static, then `watch`. When the feed is `Live`, the tune-in clip plays and the stream is queued behind it, as a program is now. There is no live position and no late-start seek.
-- **Offline:** the stand-by card with an OFF AIR slate (`Player::show_slate`), state `Failed { reason: Offline }`. The tuner keeps polling the feed and plays the stream when it turns `Live`.
-- **Stream ends or fails:** MPV reports the end of the file. The driver shows the OFF AIR card and calls `watch` again.
+The tuner's sequence and the playback driver both follow a schedule, so a live channel uses neither. The loop keeps its screen with `run::live::Live` (built in step 2):
+
+- **Tune:** static, then `watch`. When the feed is `Live`, the tune-in clip plays and the stream is queued behind it. There is no live position and no late-start seek.
+- **Offline:** the stand-by card with an OFF AIR slate (`Slate::OffAir`). The loop keeps polling the feed and plays the stream when it turns `Live`.
+- **Stream ends or fails:** MPV reports `ProgramEnded` (new) or `Failed`. The loop shows the OFF AIR card and starts a new feed.
+- **Feed fails:** OFF AIR, logged once, and a new feed a minute later.
 - **Leave the channel:** `stop`. Live channels are never prefetched, because each feed holds a Twitch session.
-- **MPV restart:** the tuner re-tunes as it does for any channel.
+- **MPV restart:** static and a new feed.
 
-The tune-in clip planner gets a live start-up cost of 7 seconds (measured 6.2 s, below).
+The tune-in clip covers MPV's start-up only, since static covers streamlink's: the planner gets a live start-up cost of 4 seconds (MPV measured 3.0 s, below).
 
 ### Guide, banner and other views
 

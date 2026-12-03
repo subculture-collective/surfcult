@@ -441,6 +441,9 @@ impl Session {
                 let playable = matches!(entry, Some(Entry::Clip | Entry::Program { .. }));
                 Ok(match event.get("reason").and_then(Value::as_str) {
                     Some("eof") if entry == Some(Entry::Clip) => Some(PlayerEvent::ClipEnded),
+                    Some("eof") if on_screen && matches!(entry, Some(Entry::Program { .. })) => {
+                        Some(PlayerEvent::ProgramEnded)
+                    }
                     Some("error") if on_screen && playable => Some(PlayerEvent::Failed),
                     _ => None,
                 })

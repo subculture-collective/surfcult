@@ -173,6 +173,8 @@ pub struct Timing {
     pub direct_start_ms: u64,
     /// The same for a program Jellyfin must transcode.
     pub transcode_start_ms: u64,
+    /// The same for a live channel's stream from its local server.
+    pub live_start_ms: u64,
     /// How far behind the live position a program may start without a seek.
     pub late_tolerance_ms: u64,
     /// How long before its scheduled start a program after a break may be
@@ -185,6 +187,8 @@ impl Default for Timing {
         Self {
             direct_start_ms: 1_000,
             transcode_start_ms: 7_000,
+            // Measured 3.0 s on the Pi for a 1080p30 Twitch stream.
+            live_start_ms: 4_000,
             late_tolerance_ms: 500,
             max_early_ms: 10 * 60 * 1000,
         }
@@ -400,6 +404,8 @@ impl<P: Player> Tuner<P> {
             }
             PlayerEvent::Failed => self.failed(),
             PlayerEvent::Restarted => self.restarted(),
+            // The driver replaces a program at its event's end.
+            PlayerEvent::ProgramEnded => {}
         }
     }
 
@@ -443,6 +449,19 @@ impl<P: Player> Tuner<P> {
             self.handle(event, now_ms);
         }
         self.tick(now_ms, store, media, streams);
+    }
+
+    /// Drops any sequence without a player command, for when the caller
+    /// takes the screen itself, as for a live channel.
+    pub fn cancel(&mut self) {
+        self.plan = None;
+        self.state = State::Idle;
+    }
+
+    /// The tune-in clip for a program that takes `start_cost_ms` to start:
+    /// the shortest clip at least that long, or the longest.
+    pub fn tune_in_clip(&self, start_cost_ms: u64) -> Option<&Clip> {
+        choose_clip(&self.tune_in, start_cost_ms)
     }
 
     /// Cancels any sequence and stops the player.

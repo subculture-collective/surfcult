@@ -4,6 +4,7 @@ pub mod guide;
 pub mod input;
 pub mod jellyfin;
 pub mod library;
+pub mod live;
 pub mod overlay;
 pub mod paint;
 pub mod player;

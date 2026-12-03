@@ -22,6 +22,7 @@ use crate::input::FakeInput;
 use crate::library::{
     AudioStream, Collection, LibraryChanges, MediaId, MediaItem, MediaKind, VideoStream,
 };
+use crate::live::{FakeFeeds, Feed, FeedCall};
 use crate::overlay::{Banner, clock};
 use crate::player::{
     Command, FakePlayer, FakeStreams, Overlay, Picture, PlayerError, Slate, Stream, VideoArea,
@@ -214,14 +215,35 @@ impl Rig {
     /// As [`Rig::new`], with the clips probed on a background thread as
     /// `surfcult run` does, so no pool has clips at startup.
     fn probing_in_background() -> Self {
-        Self::build_with("jellyfin_collection = \"Cartoons\"", false, "", true)
+        Self::build_with("jellyfin_collection = \"Cartoons\"", false, "", true, "")
+    }
+
+    /// As [`Rig::new`], with live channel 9 on `https://twitch.tv/nine` at
+    /// `720p,best`, whose feeds the returned [`FakeFeeds`] steers.
+    fn live() -> (Self, FakeFeeds) {
+        let mut rig = Self::build_with(
+            "jellyfin_collection = \"Cartoons\"",
+            false,
+            "",
+            false,
+            "[[channel]]\nnumber = 9\nname = \"NINE\"\nlive = \"https://twitch.tv/nine\"\nquality = \"720p,best\"",
+        );
+        let feeds = FakeFeeds::new();
+        rig.tv.set_feeds(Box::new(feeds.clone()));
+        (rig, feeds)
     }
 
     fn build(five_source: &str, watermark: bool, three_extra: &str) -> Self {
-        Self::build_with(five_source, watermark, three_extra, false)
+        Self::build_with(five_source, watermark, three_extra, false, "")
     }
 
-    fn build_with(five_source: &str, watermark: bool, three_extra: &str, background: bool) -> Self {
+    fn build_with(
+        five_source: &str,
+        watermark: bool,
+        three_extra: &str,
+        background: bool,
+        more_channels: &str,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         for (pool, file, _) in CLIPS {
             let pool = dir.path().join(pool);
@@ -250,6 +272,7 @@ impl Rig {
             name = "FIVE"
             source = {{ {five_source} }}
             mode = "sequential"
+            {more_channels}
             [[interstitial_pool]]
             name = "tune"
             path = "{root}/tune"
@@ -2490,4 +2513,161 @@ fn the_tv_tunes_before_the_upkeep_thread_writes_and_plays_the_schedule_once_it_h
         rig.step(at);
     }
     assert!(rig.store.schedule_end_ms(3).unwrap().is_some());
+}
+
+// Live channels.
+
+fn live_stream() -> Feed {
+    Feed::Live(Stream::new("http://127.0.0.1:39011/"))
+}
+
+fn tune_clip_then_live(commands: &[Command]) -> bool {
+    let screen: Vec<&Command> = commands
+        .iter()
+        .filter(|c| !matches!(c, Command::ShowBanner | Command::ClearBanner))
+        .collect();
+    matches!(
+        screen[..],
+        [Command::PlayClip(_), Command::QueueProgram { media_id, start_ms: 0 }]
+            if *media_id == MediaId::new("live-9")
+    )
+}
+
+/// The rig on channel 3's program, then tuned to live channel 9: static
+/// and its feed, with the commands and calls before taken.
+fn on_live_nine() -> (Rig, FakeFeeds) {
+    let (mut rig, feeds) = Rig::live();
+    hour_everywhere(&mut rig);
+    rig.start();
+    rig.go_live(T);
+    rig.take();
+    rig.tv.tune(9);
+    rig.step(T + 5_000);
+    (rig, feeds)
+}
+
+#[test]
+fn a_live_channel_plays_its_stream_behind_a_tune_in_clip() {
+    let (mut rig, feeds) = on_live_nine();
+    let commands = rig.take();
+    assert!(commands.contains(&Command::ShowStatic), "{commands:?}");
+    assert!(!commands.contains(&Command::ShowStandby), "{commands:?}");
+    assert_eq!(
+        feeds.take_calls(),
+        [FeedCall::Watch {
+            channel: 9,
+            url: "https://twitch.tv/nine".into(),
+            quality: "720p,best".into(),
+        }]
+    );
+
+    // Static stays up while the feed starts.
+    rig.step(T + 6_000);
+    assert_eq!(rig.take(), []);
+
+    feeds.set(live_stream());
+    rig.step(T + 7_000);
+    let commands = rig.take();
+    assert!(tune_clip_then_live(&commands), "{commands:?}");
+
+    rig.fake().clip_ended();
+    rig.fake().program_started(0);
+    rig.step(T + 9_000);
+    let commands = rig.take();
+    assert!(commands.contains(&Command::ShowBanner), "{commands:?}");
+    assert!(!commands.iter().any(|c| matches!(c, Command::Seek(_))));
+}
+
+#[test]
+fn an_offline_channel_shows_off_air_until_it_goes_live() {
+    let (mut rig, feeds) = on_live_nine();
+    rig.take();
+    feeds.set(Feed::Offline);
+    rig.step(T + 6_000);
+    let commands = rig.take();
+    assert_eq!(
+        commands[0],
+        Command::ShowSlate(Slate::OffAir),
+        "{commands:?}"
+    );
+    assert!(commands.contains(&Command::ShowBanner), "{commands:?}");
+
+    // The banner goes; nothing else changes while the channel is offline.
+    rig.step(T + 30_000);
+    assert_eq!(rig.take(), [Command::ClearBanner]);
+
+    feeds.set(live_stream());
+    rig.step(T + 40_000);
+    assert!(tune_clip_then_live(&rig.take()));
+}
+
+#[test]
+fn a_stream_that_ends_shows_off_air_and_starts_a_new_feed() {
+    let (mut rig, feeds) = on_live_nine();
+    feeds.set(live_stream());
+    rig.step(T + 6_000);
+    rig.fake().clip_ended();
+    rig.fake().program_started(0);
+    rig.step(T + 8_000);
+    rig.take();
+    feeds.take_calls();
+
+    rig.fake().program_ended();
+    rig.step(T + 60_000);
+    assert_eq!(rig.take()[0], Command::ShowSlate(Slate::OffAir));
+    assert!(matches!(
+        &feeds.take_calls()[..],
+        [FeedCall::Stop, FeedCall::Watch { channel: 9, .. }]
+    ));
+
+    // The new feed finds the stream live again.
+    feeds.set(live_stream());
+    rig.step(T + 61_000);
+    assert!(tune_clip_then_live(&rig.take()));
+}
+
+#[test]
+fn a_failed_feed_shows_off_air_and_is_tried_again_a_minute_later() {
+    let (mut rig, feeds) = on_live_nine();
+    rig.take();
+    feeds.take_calls();
+    feeds.set(Feed::Failed("cannot start streamlink".into()));
+    rig.step(T + 6_000);
+    assert_eq!(rig.take()[0], Command::ShowSlate(Slate::OffAir));
+
+    rig.step(T + 6_000 + live::RETRY_MS - 1);
+    assert_eq!(feeds.take_calls(), []);
+    rig.step(T + 6_000 + live::RETRY_MS);
+    assert!(matches!(
+        &feeds.take_calls()[..],
+        [FeedCall::Stop, FeedCall::Watch { channel: 9, .. }]
+    ));
+    feeds.set(live_stream());
+    rig.step(T + 7_000 + live::RETRY_MS);
+    assert!(tune_clip_then_live(&rig.take()));
+}
+
+#[test]
+fn leaving_a_live_channel_stops_its_feed_and_a_restart_starts_a_new_one() {
+    let (mut rig, feeds) = on_live_nine();
+    feeds.set(live_stream());
+    rig.step(T + 6_000);
+    feeds.take_calls();
+    rig.take();
+
+    rig.fake().restarted();
+    rig.step(T + 7_000);
+    let commands = rig.take();
+    assert!(commands.contains(&Command::ShowStatic), "{commands:?}");
+    assert!(!commands.contains(&Command::ShowStandby), "{commands:?}");
+    assert!(matches!(
+        &feeds.take_calls()[..],
+        [FeedCall::Stop, FeedCall::Watch { channel: 9, .. }]
+    ));
+
+    // Up from 9 wraps to 3, a scheduled channel.
+    rig.press(Key::Next, T + 8_000);
+    assert_eq!(feeds.take_calls(), [FeedCall::Stop]);
+    assert_eq!(feeds.watching(), None);
+    assert_eq!(rig.tv.channel(), Some(3));
 }
