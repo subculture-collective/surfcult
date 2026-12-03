@@ -85,7 +85,7 @@ use crate::input::{Input, Key};
 use crate::jellyfin::{JellyfinError, SyncReport};
 use crate::library::profile::needs_transcode;
 use crate::library::{MediaId, MediaSource};
-use crate::live::{LiveFeeds, StreamlinkFeeds};
+use crate::live::{LiveFeeds, LiveStatuses, NoStatuses, StreamlinkFeeds};
 use crate::overlay::{self, DEFAULT_BANNER_MS};
 use crate::paint::now_playing::NowPlaying;
 use crate::paint::watermark::Form;
@@ -216,6 +216,9 @@ pub struct Tv<P, I> {
     feeds: Box<dyn LiveFeeds>,
     /// The tuned channel's screen while it is a live channel.
     live: Option<Live>,
+    /// What the live channels show, for the guide and the banner: nothing
+    /// known unless [`set_statuses`](Self::set_statuses) gave a source.
+    statuses: Box<dyn LiveStatuses>,
     clock_trusted: Box<dyn FnMut() -> bool>,
     settings: Settings,
     channel: Option<u32>,
@@ -318,6 +321,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             streams,
             feeds: Box::new(StreamlinkFeeds::new(DEFAULT_STREAMLINK)),
             live: None,
+            statuses: Box::new(NoStatuses),
             clock_trusted,
             settings,
             channel: None,
@@ -362,6 +366,12 @@ impl<P: Player, I: Input> Tv<P, I> {
     /// `PATH`.
     pub fn set_feeds(&mut self, feeds: Box<dyn LiveFeeds>) {
         self.feeds = feeds;
+    }
+
+    /// Takes what the live channels show from `statuses`, such as a
+    /// [`StatusWorker`](crate::live::StatusWorker).
+    pub fn set_statuses(&mut self, statuses: Box<dyn LiveStatuses>) {
+        self.statuses = statuses;
     }
 
     /// Runs schedule upkeep with `upkeep`, such as an
@@ -443,6 +453,12 @@ impl<P: Player, I: Input> Tv<P, I> {
             filler: filler(&self.config, &self.clips, self.channel),
         };
         self.driver.step(now_ms, &mut cx);
+        if self.statuses.changed()
+            && let Some(guide) = self.guide.as_mut()
+        {
+            // Redrawn with the new titles at once.
+            guide.drawn_for = None;
+        }
         self.banner(now_ms, store);
         self.draw_guide(now_ms, store);
         self.draw_menu();
@@ -729,6 +745,7 @@ impl<P: Player, I: Input> Tv<P, I> {
         match self.channel_config(channel).map(|c| c.plan.clone()) {
             Some(Plan::Live { url, quality }) => {
                 self.tuner.cancel();
+                self.statuses.check(channel);
                 self.live = Some(Live::tune(
                     channel,
                     &url,
@@ -848,7 +865,14 @@ impl<P: Player, I: Input> Tv<P, I> {
         if self.banner_pending {
             self.banner_pending = false;
             if let Some(channel) = self.channel.and_then(|n| self.channel_config(n)) {
-                let banner = overlay::banner(channel, store, now_ms, self.config.timezone);
+                let tz = self.config.timezone;
+                let banner = match (&channel.plan, &self.live) {
+                    (Plan::Live { .. }, Some(live)) => {
+                        let status = self.statuses.status(channel.number);
+                        overlay::live_banner(channel, status.as_ref(), live.off_air(), now_ms, tz)
+                    }
+                    _ => overlay::banner(channel, store, now_ms, tz),
+                };
                 let bitmap = paint::finish(paint::banner::canvas(&banner), self.settings.crt);
                 match self.tuner.player_mut().show_banner(&bitmap) {
                     Ok(()) => {
@@ -1138,6 +1162,18 @@ impl<P: Player, I: Input> Tv<P, I> {
             .iter()
             .filter_map(|n| self.config.channels.iter().find(|c| c.number == *n))
             .collect();
+        guide.set_live(
+            channels
+                .iter()
+                .filter(|c| matches!(c.plan, Plan::Live { .. }))
+                .map(|c| {
+                    (
+                        c.number,
+                        overlay::live_title(self.statuses.status(c.number).as_ref()),
+                    )
+                })
+                .collect(),
+        );
         let (view, changed) = guide.view(&channels, store, now_ms, self.config.timezone);
         let view = view.clone();
         let player = self.tuner.player_mut();

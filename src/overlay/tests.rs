@@ -173,3 +173,81 @@ fn a_music_video_is_titled_artist_then_title() {
     // Without artists the title stands alone; the album is not shown.
     assert_eq!(program_title(&MediaId::new("bare"), &store), "Instrumental");
 }
+
+fn live_channel() -> Channel {
+    Config::parse(
+        r#"
+        timezone = "UTC"
+        [[channel]]
+        number = 40
+        name = "LOFI"
+        live = "https://twitch.tv/lofigirl"
+        "#,
+    )
+    .unwrap()
+    .channels
+    .remove(0)
+}
+
+#[test]
+fn a_live_banner_names_the_stream_or_says_off_air() {
+    let channel = live_channel();
+    let status = LiveStatus {
+        live: true,
+        title: "lofi hip hop radio".into(),
+        author: "LofiGirl".into(),
+        category: "Music".into(),
+    };
+    let banner = live_banner(&channel, Some(&status), false, at(19, 5), Tz::UTC);
+    assert_eq!(
+        (banner.number, banner.name.as_str(), banner.clock.as_str()),
+        (40, "LOFI", "19:05")
+    );
+    assert_eq!(
+        (
+            banner.title.as_str(),
+            banner.times.as_str(),
+            banner.next.as_str()
+        ),
+        ("lofi hip hop radio", "LIVE", "Music · LofiGirl")
+    );
+
+    // Before the first check, or a stream with no metadata.
+    let banner = live_banner(&channel, None, false, at(19, 5), Tz::UTC);
+    assert_eq!(
+        (
+            banner.title.as_str(),
+            banner.times.as_str(),
+            banner.next.as_str()
+        ),
+        ("LIVE", "LIVE", "")
+    );
+
+    // The screen says off air, whatever the last check said.
+    let banner = live_banner(&channel, Some(&status), true, at(19, 5), Tz::UTC);
+    assert_eq!(
+        (
+            banner.title.as_str(),
+            banner.times.as_str(),
+            banner.next.as_str()
+        ),
+        ("OFF AIR", "", "")
+    );
+}
+
+#[test]
+fn a_live_guide_title_follows_the_last_check() {
+    let live = LiveStatus {
+        live: true,
+        title: "lofi".into(),
+        ..LiveStatus::default()
+    };
+    assert_eq!(live_title(Some(&live)), "lofi");
+    assert_eq!(live_title(Some(&LiveStatus::default())), "OFF AIR");
+    let untitled = LiveStatus {
+        live: true,
+        ..LiveStatus::default()
+    };
+    assert_eq!(live_title(Some(&untitled)), "LIVE");
+    assert_eq!(live_title(None), "LIVE");
+}

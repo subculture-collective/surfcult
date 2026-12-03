@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 use chrono::{Datelike, TimeZone, Timelike};
 
-use crate::config::{Channel, Tz};
+use crate::config::{Channel, Plan, Tz};
 use crate::guide::{self, Window};
 use crate::library::{Collection, MediaId, MediaItem, MediaKind, MediaSource, SourceError};
 use crate::overlay::{cell_title, clock, program_title};
@@ -84,6 +84,8 @@ pub(super) struct Guide {
     listing: Option<Listing>,
     /// The library items read since the guide opened.
     items: RefCell<HashMap<MediaId, MediaItem>>,
+    /// What each live channel's row says, by channel number.
+    live: HashMap<u32, String>,
 }
 
 /// How much of the tall bitmap of every channel's row is drawn and sent.
@@ -160,6 +162,7 @@ impl Guide {
             later: 0,
             listing: None,
             items: RefCell::new(HashMap::new()),
+            live: HashMap::new(),
         };
         guide.follow(count);
         guide
@@ -261,6 +264,18 @@ impl Guide {
 
     /// The schedule, the channels or the library may have changed: reads
     /// them again when the focus or the grid next moves.
+    /// Sets what each live channel's row says ([`live_title`](crate::overlay::live_title)),
+    /// by channel number. A change reads the rows again before they are next
+    /// shown.
+    pub(super) fn set_live(&mut self, live: HashMap<u32, String>) {
+        if live != self.live {
+            self.live = live;
+            if let Some(listing) = self.listing.as_mut() {
+                listing.stale = true;
+            }
+        }
+    }
+
     pub(super) fn forget(&mut self) {
         self.items.get_mut().clear();
         if let Some(listing) = self.listing.as_mut() {
@@ -346,9 +361,10 @@ impl Guide {
             .take()
             .filter(|listing| listing.from == from && !listing.stale);
         let rows = kept.is_none();
-        let listing = self
-            .listing
-            .insert(kept.unwrap_or_else(|| Listing::read(from, channels, store, &media, timezone)));
+        let listing =
+            self.listing.insert(kept.unwrap_or_else(|| {
+                Listing::read(from, channels, store, &media, &self.live, timezone)
+            }));
         let date = date(now_ms, timezone);
         let header = rows || listing.view.date != date;
         listing.view.date = date;
@@ -367,12 +383,14 @@ pub(super) struct Changed {
 }
 
 impl Listing {
-    /// Reads the three half hours from `from`.
+    /// Reads the three half hours from `from`. A live channel's row is one
+    /// cell across them that says what `live` has for it.
     fn read(
         from: i64,
         channels: &[&Channel],
         store: &Store,
         media: &Remembered<'_>,
+        live: &HashMap<u32, String>,
         timezone: Tz,
     ) -> Self {
         let window = Window {
@@ -388,6 +406,15 @@ impl Listing {
             .map(|row| row.cells)
             .collect();
         cells.resize_with(channels.len(), Vec::new);
+        for (channel, cells) in channels.iter().zip(cells.iter_mut()) {
+            if let Plan::Live { .. } = channel.plan {
+                let title = live
+                    .get(&channel.number)
+                    .cloned()
+                    .unwrap_or_else(|| "LIVE".into());
+                *cells = vec![live_cell(channel.number, title, window)];
+            }
+        }
         let mut rows: Vec<GuideRow> = channels
             .iter()
             .zip(&cells)
@@ -397,7 +424,10 @@ impl Listing {
                 cells: cells
                     .iter()
                     .map(|cell| GuideCell {
-                        title: cell_title(cell, media),
+                        title: match (&channel.plan, &cell.title) {
+                            (Plan::Live { .. }, Some(title)) => title.clone(),
+                            _ => cell_title(cell, media),
+                        },
                         left: (cell.start_ms - from) as f32 / SPAN_MS as f32,
                         right: (cell.end_ms - from) as f32 / SPAN_MS as f32,
                         continues_before: cell.start_ms < from,
@@ -488,6 +518,19 @@ impl Listing {
                 .map(|c| format!("Channel {}", c.number))
                 .unwrap_or_default(),
         ];
+    }
+}
+
+/// A live channel's one cell, across `window` and beyond it both ways.
+fn live_cell(channel: u32, title: String, window: Window) -> guide::Cell {
+    guide::Cell {
+        media_id: MediaId::new(format!("live-{channel}")),
+        start_ms: window.from_ms.saturating_sub(1),
+        end_ms: window.to_ms.saturating_add(1),
+        title: Some(title),
+        description: None,
+        genres: Vec::new(),
+        songs: Vec::new(),
     }
 }
 
@@ -810,5 +853,50 @@ mod tests {
             }
         );
         assert_eq!(view.info[1], "“second”");
+    }
+
+    #[test]
+    fn a_live_channels_row_is_one_cell_that_says_what_is_on() {
+        use crate::config::Config;
+
+        let config = Config::parse(
+            r#"
+            timezone = "UTC"
+            [[channel]]
+            number = 40
+            name = "LOFI"
+            live = "https://twitch.tv/lofigirl"
+            [[channel]]
+            number = 41
+            name = "QUIET"
+            live = "https://twitch.tv/quiet"
+            "#,
+        )
+        .unwrap();
+        let channels: Vec<&Channel> = config.channels.iter().collect();
+        let store = Store::open_in_memory().unwrap();
+        let now = 2_000_000 * SLOT_MS + 60_000;
+        let mut g = Guide::new(0, 2, now);
+        g.set_live(HashMap::from([(40, "lofi radio".to_string())]));
+
+        let (view, _) = g.view(&channels, &store, now, Tz::UTC);
+        let rows: Vec<(&str, bool, bool)> = view
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .map(|c| (c.title.as_str(), c.continues_before, c.continues_after))
+            .collect();
+        // Without a title for it, a live channel says LIVE.
+        assert_eq!(rows, [("lofi radio", true, true), ("LIVE", true, true)]);
+        assert_eq!(view.info[1], "“lofi radio”");
+
+        // A new title reads the rows again.
+        g.set_live(HashMap::from([
+            (40, "lofi radio".to_string()),
+            (41, "OFF AIR".to_string()),
+        ]));
+        let (view, changed) = g.view(&channels, &store, now, Tz::UTC);
+        assert!(changed.rows);
+        assert_eq!(view.rows[1].cells[0].title, "OFF AIR");
     }
 }

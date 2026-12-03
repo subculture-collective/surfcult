@@ -28,6 +28,9 @@ use std::thread;
 
 use crate::player::Stream;
 
+mod status;
+pub use status::{FakeStatuses, LiveStatus, LiveStatuses, NoStatuses, STATUS_EVERY, StatusWorker};
+
 /// How often streamlink checks again for an offline channel's stream, in
 /// seconds.
 pub const RETRY_SECONDS: u32 = 60;
