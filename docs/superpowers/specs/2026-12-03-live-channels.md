@@ -1,6 +1,6 @@
 # Live channels
 
-Status: draft for approval, 2026-12-03. This lifts one non-goal of the [surfcult design](2026-11-22-surfcult-design.md): "live IPTV sources". It covers one kind only: a whole channel that plays a livestream URL streamlink can open, such as a Twitch channel.
+Status: built, 2026-12-03 (#132, #133 and the status step). This lifts one non-goal of the [surfcult design](2026-11-22-surfcult-design.md): "live IPTV sources". It covers one kind only: a whole channel that plays a livestream URL streamlink can open, such as a Twitch channel.
 
 ## What the viewer sees
 
@@ -83,9 +83,9 @@ Not measured: a 60 fps stream, the real display output (`--vo=gpu`), and what th
 
 Each step is one pull request.
 
-1. **Config and the empty schedule.** `Plan::Live`, its checks and the example config; `extend` makes no events for it; `now`, `schedule --day`, XMLTV and the web admin show live channels. Tuning one shows the stand-by card.
-2. **Playback.** `src/live/` with `StreamlinkFeeds` and `FakeFeeds`; the tuner and driver changes; the OFF AIR slate; streamlink in the Pi runbook and `deploy/pi`.
-3. **Status.** The `LiveStatus` worker, the guide block and the banner line.
+1. **Config and the empty schedule** (#132). `Plan::Live`, its checks and the example config; `extend` makes no events for it; `now`, `schedule --day`, XMLTV and the web admin show live channels. Tuning one shows the stand-by card.
+2. **Playback** (#133). `src/live/` with `StreamlinkFeeds` and `FakeFeeds`; the loop's own live screen (`run::live`); the OFF AIR slate; streamlink in the Pi runbook and `deploy/pi`.
+3. **Status.** The `LiveStatus` worker, the guide block and the banner line. The web admin and XMLTV keep listing live channels without programs.
 
 ## Later
 

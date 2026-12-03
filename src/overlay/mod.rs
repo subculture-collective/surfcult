@@ -13,6 +13,7 @@ use chrono::{TimeZone, Timelike};
 use crate::config::{Channel, Tz};
 use crate::guide::{self, Cell, Window};
 use crate::library::{MediaId, MediaSource};
+use crate::live::LiveStatus;
 use crate::schedule::HORIZON_MS;
 use crate::store::Store;
 use crate::timeline::{Lookup, lookup};
@@ -57,6 +58,53 @@ pub fn banner(channel: &Channel, store: &Store, now_ms: i64, timezone: Tz) -> Ba
         times,
         clock: clock(now_ms, timezone),
         next,
+    }
+}
+
+/// The banner for live channel `channel` at `now_ms`: `OFF AIR` when
+/// `off_air`, and otherwise the stream's title from `status` (`LIVE` when it
+/// has none), `LIVE` where the times go and the category and author on the
+/// second line.
+pub fn live_banner(
+    channel: &Channel,
+    status: Option<&LiveStatus>,
+    off_air: bool,
+    now_ms: i64,
+    timezone: Tz,
+) -> Banner {
+    let (title, times, next) = if off_air {
+        ("OFF AIR".to_string(), String::new(), String::new())
+    } else {
+        let status = status.filter(|s| s.live);
+        let title = status
+            .map(|s| s.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "LIVE".into());
+        let about: Vec<&str> = status
+            .iter()
+            .flat_map(|s| [s.category.as_str(), s.author.as_str()])
+            .filter(|t| !t.is_empty())
+            .collect();
+        (title, "LIVE".to_string(), about.join(" · "))
+    };
+    Banner {
+        number: channel.number,
+        name: channel.name.clone(),
+        title,
+        times,
+        clock: clock(now_ms, timezone),
+        next,
+    }
+}
+
+/// What a live channel's guide cell says: the stream's title while it is
+/// live, `OFF AIR` while it is not, and `LIVE` before the first check or for
+/// a stream with no title.
+pub fn live_title(status: Option<&LiveStatus>) -> String {
+    match status {
+        Some(s) if !s.live => "OFF AIR".into(),
+        Some(s) if !s.title.is_empty() => s.title.clone(),
+        _ => "LIVE".into(),
     }
 }
 

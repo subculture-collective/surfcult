@@ -22,7 +22,7 @@ use crate::input::FakeInput;
 use crate::library::{
     AudioStream, Collection, LibraryChanges, MediaId, MediaItem, MediaKind, VideoStream,
 };
-use crate::live::{FakeFeeds, Feed, FeedCall};
+use crate::live::{FakeFeeds, FakeStatuses, Feed, FeedCall, LiveStatus};
 use crate::overlay::{Banner, clock};
 use crate::player::{
     Command, FakePlayer, FakeStreams, Overlay, Picture, PlayerError, Slate, Stream, VideoArea,
@@ -2670,4 +2670,47 @@ fn leaving_a_live_channel_stops_its_feed_and_a_restart_starts_a_new_one() {
     assert_eq!(feeds.take_calls(), [FeedCall::Stop]);
     assert_eq!(feeds.watching(), None);
     assert_eq!(rig.tv.channel(), Some(3));
+}
+
+#[test]
+fn a_live_channels_banner_names_the_stream_and_a_tune_checks_it() {
+    let (mut rig, feeds) = Rig::live();
+    let statuses = FakeStatuses::new();
+    rig.tv.set_statuses(Box::new(statuses.clone()));
+    statuses.set(
+        9,
+        LiveStatus {
+            live: true,
+            title: "lofi radio".into(),
+            author: "LofiGirl".into(),
+            category: "Music".into(),
+        },
+    );
+    hour_everywhere(&mut rig);
+    rig.start();
+    rig.go_live(T);
+    rig.tv.tune(9);
+    assert_eq!(statuses.take_checks(), [9]);
+
+    feeds.set(live_stream());
+    rig.step(T + 6_000);
+    rig.fake().clip_ended();
+    rig.fake().program_started(0);
+    rig.step(T + 8_000);
+    let banner = rig.tv.banner_shown().unwrap();
+    assert_eq!(
+        (
+            banner.title.as_str(),
+            banner.times.as_str(),
+            banner.next.as_str()
+        ),
+        ("lofi radio", "LIVE", "Music · LofiGirl")
+    );
+
+    // The stream ends: the banner of the OFF AIR card says so.
+    rig.fake().program_ended();
+    feeds.set(Feed::Offline);
+    rig.step(T + 20_000);
+    rig.press(Key::Banner, T + 21_000);
+    assert_eq!(rig.tv.banner_shown().unwrap().title, "OFF AIR");
 }

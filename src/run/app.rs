@@ -33,12 +33,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::upkeep::UpkeepThread;
-use super::{JellyfinCovers, Settings, Tv, clock_trusted, jellyfin_streams};
+use super::{DEFAULT_STREAMLINK, JellyfinCovers, Settings, Tv, clock_trusted, jellyfin_streams};
 use crate::clips::{ClipLibrary, FfprobeProber};
-use crate::config::Config;
+use crate::config::{Config, Plan};
 use crate::input::{self, EvdevInput};
 use crate::jellyfin::{ApiKey, JellyfinClient, JellyfinConfig, SyncWorker};
-use crate::live::StreamlinkFeeds;
+use crate::live::{STATUS_EVERY, StatusWorker, StreamlinkFeeds};
 use crate::paint::Crt;
 use crate::player::mpv::{MpvConfig, MpvPlayer};
 use crate::server::{self, Control, ServerSettings, TvStatus};
@@ -134,6 +134,14 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot start the web admin's wake thread: {e}"))?;
     let mut remote = EvdevInput::new(config.keys.clone());
     remote.set_wake(wake);
+    let live_channels: Vec<(u32, String)> = config
+        .channels
+        .iter()
+        .filter_map(|c| match &c.plan {
+            Plan::Live { url, .. } => Some((c.number, url.clone())),
+            _ => None,
+        })
+        .collect();
     let mut tv = Tv::new(
         config,
         player,
@@ -145,11 +153,17 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
     );
     tv.set_covers(Box::new(covers));
     tv.set_upkeep(Box::new(upkeep));
-    if let Some(streamlink) = std::env::var(STREAMLINK_ENV)
+    let streamlink = std::env::var(STREAMLINK_ENV)
         .ok()
         .filter(|s| !s.trim().is_empty())
-    {
-        tv.set_feeds(Box::new(StreamlinkFeeds::new(streamlink)));
+        .unwrap_or_else(|| DEFAULT_STREAMLINK.to_string());
+    tv.set_feeds(Box::new(StreamlinkFeeds::new(streamlink.clone())));
+    if !live_channels.is_empty() {
+        tv.set_statuses(Box::new(StatusWorker::start(
+            streamlink,
+            live_channels,
+            STATUS_EVERY,
+        )));
     }
     tv.start(now_ms(), &mut store);
     while !stop.load(Ordering::Relaxed) && !tv.quit_requested() {

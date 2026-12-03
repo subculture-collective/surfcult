@@ -70,6 +70,11 @@ impl Live {
         }
     }
 
+    /// Whether the OFF AIR card is on screen.
+    pub(super) fn off_air(&self) -> bool {
+        self.phase == Phase::OffAir
+    }
+
     /// Follows the feed at `now_ms`. Returns `true` when the screen has just
     /// landed on the stream's start-up or the OFF AIR card from static.
     pub(super) fn step<P: Player>(
@@ -90,7 +95,7 @@ impl Live {
                 false
             }
             (Phase::Static, Feed::Offline) => {
-                self.off_air(tuner.player_mut());
+                self.show_off_air(tuner.player_mut());
                 true
             }
             (phase, Feed::Failed(why)) if self.retry_ms.is_none() => {
@@ -103,7 +108,7 @@ impl Live {
                     return false;
                 }
                 // A failure while the stream plays also ends the stream.
-                self.off_air(tuner.player_mut());
+                self.show_off_air(tuner.player_mut());
                 phase == Phase::Static
             }
             _ => false,
@@ -125,7 +130,7 @@ impl Live {
             }
             (PlayerEvent::ProgramEnded | PlayerEvent::Failed, Phase::Starting | Phase::Playing) => {
                 eprintln!("surfcult: channel {}: the stream ended", self.channel);
-                self.off_air(player);
+                self.show_off_air(player);
                 self.restart(feeds);
                 false
             }
@@ -158,12 +163,12 @@ impl Live {
                     "surfcult: channel {}: cannot play the stream: {e}",
                     self.channel
                 );
-                self.off_air(player);
+                self.show_off_air(player);
             }
         }
     }
 
-    fn off_air(&mut self, player: &mut impl Player) {
+    fn show_off_air(&mut self, player: &mut impl Player) {
         show(self.channel, player.show_slate(Slate::OffAir));
         self.phase = Phase::OffAir;
     }

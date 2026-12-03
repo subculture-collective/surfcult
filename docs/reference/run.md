@@ -287,7 +287,11 @@ A channel with `live` plays a livestream, such as a Twitch channel, and has no s
 - A feed that fails (streamlink missing, an error, an exit) shows OFF AIR, is logged once and is started again a minute later.
 - A player restart shows static and starts a new feed, since the stream's server lost its client.
 
-The banner of a live channel has no program yet; the guide shows the channel with nothing scheduled. Both get the stream's title in a later step.
+What each live channel shows comes from `live::StatusWorker`, a thread named `surfcult-live-status` that runs `streamlink --json <url>` for every live channel at startup and every 5 minutes (`live::STATUS_EVERY`), and for a channel at once when the viewer tunes to it. A live answer gives the stream's title, author and category; `No playable streams` means offline; any other answer keeps what was known. Without live channels the thread does not start.
+
+- The banner of a live channel (`overlay::live_banner`) shows the stream's title (`LIVE` before the first answer or for a stream with no title), `LIVE` where a program's times go, and the category and author on the second line, as `Music · LofiGirl`. On the OFF AIR card it says `OFF AIR`, whatever the last answer said.
+- In the guide a live channel's row is one cell across the window (`overlay::live_title`): the title while it is live, `OFF AIR` while it is not, `LIVE` before the first answer. A new answer redraws an open guide.
+- The web admin and XMLTV do not ask streamlink; they list a live channel with no programs.
 
 ## Music channels
 
