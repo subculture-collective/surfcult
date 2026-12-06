@@ -27,7 +27,19 @@ The sync sends only `GET` requests. The cover card's image request is a `GET` to
 | An album cover, for the cover card | `GET /Items/<album id>/Images/Primary?format=Png&maxWidth=440&maxHeight=440` (`JellyfinClient::primary_image`; the body is read as bytes with `JellyfinHttp::get_bytes`) |
 | Stop a transcode | `DELETE /Videos/ActiveEncodings?DeviceId=surfcult&PlaySessionId=<session>` |
 
-Paging follows `TotalRecordCount`. If a list ends before its count, the sync fails rather than caching a partial library. An item that appears on two pages is cached once.
+Paging follows `TotalRecordCount`.
+
+## Clip folders
+
+A clip pool with a `jellyfin` folder ([Clips](clips.md#clips-from-jellyfin)) is listed by every library fetch. `surfcult run` gives the client the folders of its pools with `JellyfinClient::with_clip_folders`; a client without folders asks for nothing more. For each folder the fetch:
+
+1. finds the library by name in `GET /Library/MediaFolders?IsHidden=false`;
+2. finds each folder below it by name with `GET /Items?ParentId=<id>&IsFolder=true&EnableImages=false&EnableUserData=false&SortBy=SortName`;
+3. lists the videos with `GET /Items?ParentId=<folder id>&Recursive=true&IncludeItemTypes=Video&Fields=Path&EnableImages=false&EnableUserData=false&SortBy=SortName`, page by page, each video once.
+
+A video without a positive `RunTimeTicks` is kept without a length and reported, not played. A library or folder that is not found gives that folder a problem and no videos; only a failed request fails the fetch, and then nothing is written. The folders are part of the fetched snapshot (`FetchedLibrary::clips`) and of its fingerprint, so a sync that finds the same library and the same clips writes nothing. Without clip folders the fingerprint is computed as before they existed. `Store::replace_library_and_clips` writes the library and the folders in one transaction.
+
+Paging, for every list, follows `TotalRecordCount`. If a list ends before its count, the sync fails rather than caching a partial library. An item that appears on two pages is cached once.
 
 Songs are asked for only from libraries whose `CollectionType` is `music`, one library at a time, and each page is parsed into cache entries before the next is read, so at most one page (500 songs) is held as JSON. The other lists are read whole and then parsed. Songs come sorted by album artist, album, disc, track and name, so one album's songs are together in the cache and a `sequential` music channel plays albums in order.
 

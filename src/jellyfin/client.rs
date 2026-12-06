@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::config::{ApiKey, JellyfinConfig};
 use super::http::{HttpError, JellyfinHttp, UreqHttp};
 use super::wire::{self, Parsed};
+use crate::clips::JellyfinFolder;
 use crate::library::{Collection, MediaId, MediaKind};
 use crate::store::{LibraryEntry, StoreError};
 
@@ -27,6 +28,11 @@ const MUSIC_LIBRARY: &str = "music";
 const SONG_QUERY: &str = "Recursive=true&IncludeItemTypes=Audio\
      &Fields=Path,Genres,MediaStreams&EnableImages=false&EnableUserData=false\
      &SortBy=AlbumArtist,Album,ParentIndexNumber,IndexNumber,SortName";
+
+/// What a clip folder request asks for: every video below the folder, with
+/// its path for reports, in name order.
+const CLIP_QUERY: &str = "Recursive=true&IncludeItemTypes=Video&Fields=Path\
+     &EnableImages=false&EnableUserData=false&SortBy=SortName";
 
 /// Why talking to Jellyfin, or caching what it said, failed. None of these
 /// carry the API key.
@@ -83,6 +89,8 @@ pub(super) struct FetchedLibrary {
     /// Items listed but not kept: placeholders, items without a runtime, and
     /// items whose JSON had the wrong shape.
     pub skipped: usize,
+    /// The videos of each clip folder ([`JellyfinClient::with_clip_folders`]).
+    pub clips: Vec<JellyfinFolder>,
 }
 
 impl FetchedLibrary {
@@ -94,6 +102,11 @@ impl FetchedLibrary {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.entries.hash(&mut hasher);
         self.collections.hash(&mut hasher);
+        // Without clip folders the fingerprint stays what it was before they
+        // existed, so an upgrade does not rewrite the library.
+        if !self.clips.is_empty() {
+            self.clips.hash(&mut hasher);
+        }
         hasher.finish()
     }
 }
@@ -105,6 +118,9 @@ pub struct JellyfinClient {
     key: ApiKey,
     /// The user `PlaybackInfo` is requested for; looked up once if not given.
     user_id: Mutex<Option<String>>,
+    /// The folders whose videos a fetch lists as clips, as the pools'
+    /// `jellyfin` keys write them.
+    clip_folders: Vec<String>,
 }
 
 impl JellyfinClient {
@@ -132,7 +148,16 @@ impl JellyfinClient {
             http: Box::new(http),
             key,
             user_id: Mutex::new(None),
+            clip_folders: Vec::new(),
         }
+    }
+
+    /// This client with every library fetch also listing the videos of
+    /// `folders`, each a library name, then `/` and folder names, such as
+    /// `Interstitials/commercials-90s`.
+    pub fn with_clip_folders(mut self, folders: Vec<String>) -> Self {
+        self.clip_folders = folders;
+        self
     }
 
     /// The user playback is requested for: the one given in the config, or
@@ -293,10 +318,107 @@ impl JellyfinClient {
             self.add_songs(id, name, &mut entries, &mut skipped)?;
         }
         let collections = self.fetch_collections(&entries)?;
+        let clips = self.fetch_clip_folders()?;
         Ok(FetchedLibrary {
             entries,
             collections,
             skipped,
+            clips,
+        })
+    }
+
+    /// Lists the videos of every clip folder. A library or folder that is
+    /// not found gives a folder with a problem and no videos; only a failed
+    /// request fails the fetch.
+    fn fetch_clip_folders(&self) -> Result<Vec<JellyfinFolder>, JellyfinError> {
+        if self.clip_folders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut libraries = Vec::new();
+        for value in self.get_list("/Library/MediaFolders", "IsHidden=false")? {
+            if let Ok(raw) = serde_json::from_value::<wire::RawCollection>(value) {
+                libraries.push((raw.id, raw.name.unwrap_or_default()));
+            }
+        }
+        self.clip_folders
+            .iter()
+            .map(|folder| self.fetch_clip_folder(folder, &libraries))
+            .collect()
+    }
+
+    /// Finds `folder` by name, its library among `libraries` (id and name)
+    /// and then each folder below it, and lists the videos in it and its
+    /// subfolders, each once.
+    fn fetch_clip_folder(
+        &self,
+        folder: &str,
+        libraries: &[(String, String)],
+    ) -> Result<JellyfinFolder, JellyfinError> {
+        let missing = |problem: String| JellyfinFolder {
+            folder: folder.to_string(),
+            problem: Some(problem),
+            items: Vec::new(),
+        };
+        let mut names = folder.split('/');
+        let library = names.next().unwrap_or_default();
+        let Some((library_id, _)) = libraries.iter().find(|(_, name)| name == library) else {
+            return Ok(missing(format!(
+                "Jellyfin has no library named {library:?}"
+            )));
+        };
+        let mut id = library_id.clone();
+        let mut path = library.to_string();
+        for name in names {
+            let mut found = None;
+            self.for_each_page(
+                "/Items",
+                &format!(
+                    "ParentId={}&IsFolder=true&EnableImages=false&EnableUserData=false&SortBy=SortName",
+                    encode(&id)
+                ),
+                |page| {
+                    for value in page {
+                        let Ok(child) = serde_json::from_value::<wire::RawFolder>(value) else {
+                            continue;
+                        };
+                        if found.is_none()
+                            && child.is_folder == Some(true)
+                            && child.name.as_deref() == Some(name)
+                        {
+                            found = Some(child.id);
+                        }
+                    }
+                },
+            )?;
+            let Some(child) = found else {
+                return Ok(missing(format!(
+                    "Jellyfin has no folder {name:?} in {path:?}"
+                )));
+            };
+            id = child;
+            path = format!("{path}/{name}");
+        }
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        self.for_each_page(
+            "/Items",
+            &format!("ParentId={}&{CLIP_QUERY}", encode(&id)),
+            |page| {
+                for value in page {
+                    // Paging by name can repeat an item that shares its name
+                    // with another.
+                    if let Some(item) = wire::parse_clip(value)
+                        && seen.insert(item.id.clone())
+                    {
+                        items.push(item);
+                    }
+                }
+            },
+        )?;
+        Ok(JellyfinFolder {
+            folder: folder.to_string(),
+            problem: None,
+            items,
         })
     }
 

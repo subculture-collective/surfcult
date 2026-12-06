@@ -677,6 +677,7 @@ fn player_with(fake: &FakeMpv, dir: &Path, filters: &[Filter], standby: &[Filter
         glitch,
         overlays: HashMap::new(),
         picture: None,
+        jellyfin: None,
     }
 }
 
@@ -693,6 +694,64 @@ fn the_watchdog_asks_mpv_for_its_pid_at_most_once_per_interval() {
     assert_eq!(player.poll_event(), None);
     assert_eq!(fake.commands(), [json!(["get_property", "pid"])]);
     assert!(player.pid().is_some());
+}
+
+#[test]
+fn a_jellyfin_clip_streams_the_stored_file_with_the_key_only_in_the_header() {
+    let fake = FakeMpv::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut player = player_on(&fake, dir.path())
+        .with_jellyfin("http://jellyfin:8096/", "MediaBrowser Token=\"KEY\"".into());
+    let ad = ClipSource::Jellyfin(MediaId::new("47d7bb834892ee9d76f93f1d55dbbab5"));
+    player.play_clip(&ad).unwrap();
+    player.queue_looping_clip(&ad).unwrap();
+    player
+        .queue_clip(&PathBuf::from("/clips/ad.mp4").into())
+        .unwrap();
+    let url = "http://jellyfin:8096/Videos/47d7bb834892ee9d76f93f1d55dbbab5/stream?static=true";
+    let header = json!([
+        "set_property",
+        "http-header-fields",
+        ["Authorization: MediaBrowser Token=\"KEY\""]
+    ]);
+    let commands = fake.commands();
+    assert_eq!(
+        commands,
+        [
+            header.clone(),
+            json!(["loadfile", url, "replace", -1, {}]),
+            header,
+            json!(["loadfile", url, "append", -1, { "loop-file": "inf" }]),
+            json!(["loadfile", "/clips/ad.mp4", "append", -1, {}]),
+        ]
+    );
+    for command in commands {
+        if command[0] == "loadfile" {
+            assert!(!command.to_string().contains("KEY"), "{command}");
+        }
+    }
+    // A Jellyfin clip ends and fails as a local one does.
+    fake.event(start_file(1));
+    fake.event(end_file(1, "eof"));
+    fake.event(start_file(2));
+    fake.event(end_file(2, "error"));
+    assert_eq!(player.poll_event(), Some(PlayerEvent::ClipEnded));
+    assert_eq!(player.poll_event(), Some(PlayerEvent::Failed));
+}
+
+#[test]
+fn a_jellyfin_clip_needs_a_server_and_a_plain_id() {
+    let fake = FakeMpv::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut player = player_on(&fake, dir.path());
+    let ad = ClipSource::Jellyfin(MediaId::new("47d7bb834892ee9d76f93f1d55dbbab5"));
+    assert!(player.play_clip(&ad).is_err());
+    let mut player = player.with_jellyfin("http://jellyfin", "MediaBrowser Token=\"KEY\"".into());
+    for id in ["", "../Users", "abc?api_key=x", "/clips/a.mp4"] {
+        let clip = ClipSource::Jellyfin(MediaId::new(id));
+        assert!(player.queue_clip(&clip).is_err(), "{id:?}");
+    }
+    assert!(fake.commands().is_empty());
 }
 
 #[test]
@@ -1327,7 +1386,7 @@ mod real {
         let mut player = MpvPlayer::start(headless(&dir.path().join("run"))).unwrap();
 
         player.show_static().unwrap();
-        player.play_clip(&clip).unwrap();
+        player.play_clip(&clip.clone().into()).unwrap();
         player
             .queue_program(
                 &MediaId::new("p"),
@@ -1391,7 +1450,7 @@ mod real {
                 1_000,
             )
             .unwrap();
-        player.queue_clip(&clip).unwrap();
+        player.queue_clip(&clip.clone().into()).unwrap();
         let banner = Overlay {
             x: 80,
             y: 802,
@@ -1412,7 +1471,7 @@ mod real {
         assert!((900..=1_400).contains(&position_ms), "{position_ms}");
         player.clear_banner().unwrap();
         player.show_banner(&banner).unwrap();
-        player.play_clip(&clip).unwrap();
+        player.play_clip(&clip.clone().into()).unwrap();
         // The clip removed the banner, so clearing it sends nothing.
         player.clear_banner().unwrap();
         // MPV accepts the guide's video area and the way back.
@@ -1442,7 +1501,7 @@ mod real {
         let seconds = property("time-pos").as_f64().unwrap();
         assert!(seconds >= 2.0, "{seconds}");
 
-        player.play_clip(&clip).unwrap();
+        player.play_clip(&clip.clone().into()).unwrap();
         let events = wait_for(&mut player, 10, |e| *e == PlayerEvent::ClipEnded);
         assert_eq!(events, [PlayerEvent::ClipEnded]);
     }
@@ -1482,7 +1541,7 @@ mod real {
             })
         };
         let mut player = MpvPlayer::start(headless(&dir.path().join("run"))).unwrap();
-        player.play_clip(&clip).unwrap();
+        player.play_clip(&clip.clone().into()).unwrap();
         player
             .queue_program(
                 &MediaId::new("abc"),
@@ -1511,7 +1570,7 @@ mod real {
         let clip = make_clip(dir.path(), "clip.mp4", 1);
         let long = make_clip(dir.path(), "long.mp4", 30);
         let mut player = MpvPlayer::start(headless(&dir.path().join("run"))).unwrap();
-        player.play_clip(&long).unwrap();
+        player.play_clip(&long.clone().into()).unwrap();
         let first = player.pid().unwrap();
 
         let killed = Command::new("kill")
@@ -1524,7 +1583,7 @@ mod real {
         assert_ne!(player.pid(), Some(first));
 
         // The new MPV works, and nothing from the old one leaks through.
-        player.play_clip(&clip).unwrap();
+        player.play_clip(&clip.clone().into()).unwrap();
         let events = wait_for(&mut player, 10, |e| *e == PlayerEvent::ClipEnded);
         assert_eq!(events, [PlayerEvent::ClipEnded]);
     }
@@ -1541,7 +1600,7 @@ mod real {
             ..headless(&dir.path().join("run"))
         };
         let mut player = MpvPlayer::start(config).unwrap();
-        player.play_clip(&long).unwrap();
+        player.play_clip(&long.clone().into()).unwrap();
         let first = player.pid().unwrap();
 
         // A stopped process is alive but answers nothing.

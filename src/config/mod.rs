@@ -361,11 +361,41 @@ pub enum Rotation {
     Shuffle,
 }
 
-/// A named directory of short local clips.
+/// Where a pool's clips come from: its `path` or its `jellyfin` key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolSource {
+    /// A directory of local files.
+    Dir(PathBuf),
+    /// A Jellyfin folder: a library name, then `/` and the folder names
+    /// inside it, such as `Interstitials/commercials-90s`. A library name
+    /// alone means the whole library.
+    Jellyfin(String),
+}
+
+impl PoolSource {
+    /// The local directory, for a `path` pool.
+    pub fn dir(&self) -> Option<&Path> {
+        match self {
+            Self::Dir(dir) => Some(dir),
+            Self::Jellyfin(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for PoolSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dir(dir) => write!(f, "{}", dir.display()),
+            Self::Jellyfin(folder) => write!(f, "Jellyfin {folder}"),
+        }
+    }
+}
+
+/// A named set of short clips: a local directory or a Jellyfin folder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InterstitialPool {
     pub name: String,
-    pub path: PathBuf,
+    pub source: PoolSource,
     /// What the clips are. Without a `kind` key, `commercial` for a pool a
     /// channel's `breaks` draws from (`breaks.pool` or `breaks.pools`) and
     /// `filler` for any other.

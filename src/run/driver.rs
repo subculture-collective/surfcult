@@ -317,7 +317,7 @@ impl Driver {
                         fitted.events.iter().find(|e| e.kind == EventKind::Filler)
                         && let Some(clip) = clip_for(cx.clips, &filler_event.media_id)
                     {
-                        match cx.player.queue_clip(&clip.path) {
+                        match cx.player.queue_clip(&clip.source) {
                             Ok(()) => f.queued = Some(filler_event.clone()),
                             Err(e) => eprintln!(
                                 "surfcult: channel {}: cannot queue filler: {e}",
@@ -599,12 +599,12 @@ impl Following {
             )),
             Some(clip) if shorter_than(clip, &event) => cx
                 .player
-                .loop_clip(&clip.path)
+                .loop_clip(&clip.source)
                 .map(|()| clip.duration)
                 .map_err(|e| format!("cannot play the clip {}: {e}", event.media_id)),
             Some(clip) => cx
                 .player
-                .play_clip(&clip.path)
+                .play_clip(&clip.source)
                 .map(|()| clip.duration)
                 .map_err(|e| format!("cannot play the clip {}: {e}", event.media_id)),
         };
@@ -734,8 +734,10 @@ impl Following {
                 .map(|()| self.awaiting = Some(next.media_id.clone()))
         } else {
             match clip_for(cx.clips, &next.media_id) {
-                Some(clip) if shorter_than(clip, &next) => cx.player.queue_looping_clip(&clip.path),
-                Some(clip) => cx.player.queue_clip(&clip.path),
+                Some(clip) if shorter_than(clip, &next) => {
+                    cx.player.queue_looping_clip(&clip.source)
+                }
+                Some(clip) => cx.player.queue_clip(&clip.source),
                 // The boundary shows the card and logs why.
                 None => return,
             }

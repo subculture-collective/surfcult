@@ -173,7 +173,7 @@ Every clip the channel airs counts as an airing in each pool that holds it, what
 
 ### Clip ids
 
-A clip's `media_id` is its canonical path as text (`schedule::clip_media_id`). Clips whose path is not valid UTF-8 are left out. The event kind tells a clip (`Break`, `Filler`, `Ident`) from a Jellyfin item (`Program`). The tuner joins at the program after a break (`timeline::program_from`); the run loop's playback driver plays break, filler and ident clips by this id ([run.md](run.md#the-playback-driver)).
+A clip's `media_id` is its canonical path as text, or for a clip from a Jellyfin pool its Jellyfin item id (`schedule::clip_media_id`). A path starts with `/` and an id never does. Clips whose path is not valid UTF-8 are left out. The event kind tells a clip (`Break`, `Filler`, `Ident`) from a Jellyfin item (`Program`). The tuner joins at the program after a break (`timeline::program_from`); the run loop's playback driver plays break, filler and ident clips by this id ([run.md](run.md#the-playback-driver)).
 
 ### Determinism
 

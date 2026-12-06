@@ -1,6 +1,6 @@
 # Clips
 
-Clips are short local video files that fill breaks, cover a tune-in, pad gaps and show slates: ads, station idents, bumpers, previews and emergency slates. They live on the Pi's own storage, not in Jellyfin, so they play without the network.
+Clips are short videos that fill breaks, cover a tune-in, pad gaps and show slates: ads, station idents, bumpers, previews and emergency slates. A pool's clips are files on the TV's own storage, which play without the network, or videos in a Jellyfin folder, which need no local copy. Keep the small pools (tune-in, idents, bumps, filler, sign-off) local, so a TV still has something to show when Jellyfin is down.
 
 The code is in `src/clips/`. It reads clips and their lengths. It does not choose or rotate them; the schedule generator and the tuner do that.
 
@@ -17,6 +17,31 @@ path = "/var/lib/surfcult/clips/ads-90s"
 ```
 
 Put the clip files directly in that directory. The scan does not look in subdirectories. Clips in a pool are sorted by file name, so the order is the same on every scan.
+
+## Clips from Jellyfin
+
+A pool can name a Jellyfin folder with `jellyfin` instead of a directory with `path`:
+
+```toml
+[[interstitial_pool]]
+name = "commercials-90s"
+jellyfin = "Interstitials/commercials-90s"
+kind = "commercial"
+rotation = "shuffle"
+repeat_after = "3h"
+```
+
+`jellyfin` is a library name, then `/`, then the names of the folders inside it, matched exactly at each level. A library name alone (`"Interstitials"`) means the whole library. The pool holds every `Video` in the folder and its subfolders, in Jellyfin's name order. `check-config` reports a pool with both `path` and `jellyfin`, with neither, or with an empty folder name. Every other pool key, and every place a pool is used, works the same for both kinds.
+
+Nothing is probed. Each library sync ([Jellyfin source](jellyfin.md#clip-folders)) lists each pool's folder and takes Jellyfin's length (`RunTimeTicks`) as the clip's length. It stores the result with the library, in the same transaction, so `surfcult run` starts with the clips from the last sync and keeps them while Jellyfin is down. `ClipLibrary::set_jellyfin` turns the stored folders into the pools' clips; `run` calls it at startup and after each sync that wrote the library.
+
+A Jellyfin clip is `ClipSource::Jellyfin(<item id>)` and its schedule `media_id` is the item id, as for a program; a local clip's is its resolved path. A path starts with `/` and a Jellyfin id never does. MPV streams the clip from `<Jellyfin URL>/Videos/<id>/stream?static=true` ([Player](player.md#jellyfin-clips)).
+
+These are reported as issues, like a file ffprobe cannot read:
+
+- a video Jellyfin has no length for yet. Jellyfin reads lengths in the background, so it usually joins the pool at a later sync;
+- a library or folder that does not exist (the pool is empty);
+- a pool whose folder no sync has listed yet, such as on the first start after adding it (the pool is empty until the sync finishes).
 
 ## Pool kinds
 
@@ -84,7 +109,7 @@ A failed probe is stored like a duration, so a bad file is not probed again on e
 let library = ClipLibrary::scan(&config.pools, FfprobeProber::new());
 if let Some(pool) = library.pool("ads-90s") {
     for clip in pool.clips() {
-        println!("{} {:?}", clip.path.display(), clip.duration);
+        println!("{} {:?}", clip.source, clip.duration);
     }
     println!("total {:?}", pool.total_duration());
 }

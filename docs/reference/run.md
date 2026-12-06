@@ -50,13 +50,13 @@ Every channel in the config is listed; the config has no way to disable one.
 | `SURFCULT_CLOCK_TRUSTED` | `1` trusts the clock and `0` distrusts it, overriding systemd. For testing. |
 | `XDG_RUNTIME_DIR` | MPV's runtime directory is `$XDG_RUNTIME_DIR/surfcult`, or `/run/user/<uid>/surfcult` without it. |
 
-The key goes only into the `Authorization: MediaBrowser Token="..."` header, for Jellyfin's API and for MPV's `http-header-fields` property. It is never in a URL, a command line or a log line.
+The key goes only into the `Authorization: MediaBrowser Token="..."` header, for Jellyfin's API and for MPV's `http-header-fields` property, which programs and Jellyfin clips use. It is never in a URL, a command line or a log line.
 
 ## Startup
 
 1. Load `channels.toml` and open the store, migrating it. The loop's connection [defers its small writes](#two-writers).
 2. List the clip pools. Durations come from the store's probe cache; new and changed files are probed on two background threads and join their pools as they finish, so startup does not wait for ffprobe ([the probe cache](clips.md#the-probe-cache)). With files to probe, `probing N new clips` is logged. Skipped files are logged once each, including ones a background probe finds bad later.
-3. Start the sync worker. It fetches the library at once and then every `SURFCULT_SYNC_MINUTES`, on its own thread.
+3. Start the sync worker. It fetches the library, with the folders of the [Jellyfin clip pools](clips.md#clips-from-jellyfin), at once and then every `SURFCULT_SYNC_MINUTES`, on its own thread. The Jellyfin pools start with the clips the last sync stored, and take the new ones after each sync that writes the library.
 4. Start the schedule upkeep thread, `surfcult-upkeep`, with a second connection to the database. It writes each library the sync worker fetched and keeps the schedules (see [schedule upkeep](#schedule-upkeep)).
 5. Start MPV with the Pi output flags and the `[display]` filters. The runtime directory is created with mode 700.
 6. If the clock is not trusted, show the clock slate and wait for it (see [the clock](#schedules-and-the-clock)). Otherwise show the stand-by card, ask the upkeep thread for an upkeep and tune the lowest channel number at once. A channel whose schedule is not written yet, as on a first start with an empty database, shows the stand-by card until the upkeep thread reports it; then it plays what is on.
@@ -166,7 +166,7 @@ A channel change stops the transcodes of the program on screen and runs the tune
 When the tuner's sequence is over the driver follows the channel's stored events. At each event boundary it shows what the schedule has then:
 
 - **Program**: its media at the live position. A program cut by breaks continues at the next segment's offset. A segment that continues the media on screen with no break between needs no command.
-- **Break, filler or ident**: the local clip whose canonical path is the event's media id. A clip shorter than its event, such as a break's pad that repeats one ident, loops until the event ends. A clip that is not in the scanned pools, or that the player cannot play, shows the stand-by card for the rest of the event.
+- **Break, filler or ident**: the clip whose media id is the event's: a local clip's canonical path or a Jellyfin clip's item id. A clip shorter than its event, such as a break's pad that repeats one ident, loops until the event ends. A clip that is not in the scanned pools, or that the player cannot play, shows the stand-by card for the rest of the event.
 - **No event** (a gap, dead air, or off the air after a sign-off): the stand-by card until the next event. A program after the card starts its expected start-up time early (1 s for direct play, 7 s for a transcode), so it is on screen when its event starts; a clip after the card starts on time.
 
 The position always comes from the schedule at the current time. Switching away and back never restarts a program, and never resumes where the viewer left.

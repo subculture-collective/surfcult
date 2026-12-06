@@ -79,7 +79,7 @@ use live::Live;
 use menu::{CRT_SETTING, Menu, crt_name, next_crt};
 use watermark::Watermark;
 
-use crate::clips::{Clip, ClipLibrary};
+use crate::clips::{Clip, ClipLibrary, jellyfin_folders};
 use crate::config::{Channel, Config, Offline, Picture, Plan};
 use crate::input::{Input, Key};
 use crate::jellyfin::{JellyfinError, SyncReport};
@@ -591,6 +591,7 @@ impl<P: Player, I: Input> Tv<P, I> {
                 }
                 if report.written {
                     self.forget_guide_listings();
+                    self.reload_jellyfin_clips(store);
                 }
                 // While the clock slate is up, the start asks for one.
                 if report.written && !self.waiting_for_clock {
@@ -1524,6 +1525,21 @@ impl<P: Player, I: Input> Tv<P, I> {
             .map(|pool| pool.clips().to_vec())
             .unwrap_or_default();
         self.tuner.set_tune_in(tune_in);
+    }
+
+    /// Gives the Jellyfin pools the clips the last sync stored. Does nothing
+    /// without Jellyfin pools.
+    fn reload_jellyfin_clips(&mut self, store: &mut Store) {
+        if jellyfin_folders(&self.config.pools).is_empty() {
+            return;
+        }
+        match store.jellyfin_clips() {
+            Ok(synced) => {
+                self.clips.set_jellyfin(synced);
+                self.clips_changed(store);
+            }
+            Err(e) => eprintln!("surfcult: {e}; the Jellyfin pools keep their clips"),
+        }
     }
 
     /// Has the upkeep store the probe results since the last call.

@@ -16,7 +16,7 @@ use super::duration::{parse_duration, parse_minute_of_day};
 use super::{
     Between, Block, Breaks, Channel, ClipKind, Config, DEFAULT_LIVE_QUALITY, DEFAULT_TUNE_IN_POOL,
     Day, Display, Filter, Interlude, InterstitialPool, Lineup, Mode, Offline, Picture, Plan,
-    PoolUse, Problem, Rotation, SignOff, Source, Tz, WeightedPool, WeightedSource,
+    PoolSource, PoolUse, Problem, Rotation, SignOff, Source, Tz, WeightedPool, WeightedSource,
 };
 
 #[derive(Deserialize)]
@@ -237,7 +237,8 @@ impl<'de> Deserialize<'de> for RawWeightedSource {
 #[serde(deny_unknown_fields)]
 struct RawPool {
     name: String,
-    path: PathBuf,
+    path: Option<PathBuf>,
+    jellyfin: Option<String>,
     kind: Option<String>,
     rotation: Option<String>,
     repeat_after: Option<String>,
@@ -325,9 +326,34 @@ impl RawConfig {
                     ),
                 );
             }
+            let source = match (&pool.path, &pool.jellyfin) {
+                (Some(path), None) => PoolSource::Dir(path.clone()),
+                (None, Some(folder)) => {
+                    if folder.split('/').any(|name| name.trim().is_empty()) {
+                        problems.add(
+                            at("jellyfin"),
+                            format!(
+                                "{folder:?} is not a folder; use a library name, then / and folder names, such as \"Interstitials/commercials-90s\""
+                            ),
+                        );
+                    }
+                    PoolSource::Jellyfin(folder.clone())
+                }
+                (Some(path), Some(_)) => {
+                    problems.add(at("jellyfin"), "use path or jellyfin, not both");
+                    PoolSource::Dir(path.clone())
+                }
+                (None, None) => {
+                    problems.add(
+                        at("path"),
+                        "missing; give the clip directory as path or a Jellyfin folder as jellyfin",
+                    );
+                    PoolSource::Dir(PathBuf::new())
+                }
+            };
             pools.push(InterstitialPool {
                 name: pool.name.clone(),
-                path: pool.path.clone(),
+                source,
                 kind,
                 rotation,
                 repeat_after,

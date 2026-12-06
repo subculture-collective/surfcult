@@ -36,12 +36,14 @@ pub(super) struct EditBody {
     pub(super) source_kinds: Vec<String>,
 }
 
-/// An interstitial pool's name and its `kind`, such as `commercial` or
-/// `bump`.
+/// An interstitial pool's name, its `kind`, such as `commercial` or
+/// `bump`, and where its clips come from: its directory, or `Jellyfin`
+/// and its folder.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct PoolBody {
     pub(super) name: String,
     pub(super) kind: String,
+    pub(super) source: String,
 }
 
 /// `GET /channels/{number}`: the channel's settings as the file writes them.
@@ -128,6 +130,7 @@ fn body(state: &AppState, number: u32, settings: ChannelSettings) -> EditBody {
             .map(|pool| PoolBody {
                 name: pool.name.clone(),
                 kind: pool.kind.name().to_string(),
+                source: pool.source.to_string(),
             })
             .collect(),
         source_kinds: SOURCE_KINDS.iter().map(|kind| kind.to_string()).collect(),

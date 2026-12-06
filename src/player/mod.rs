@@ -1,7 +1,7 @@
 //! The screen as the tuner sees it.
 //!
 //! [`Player`] is a list of intentions: show static or the stand-by card, play
-//! or queue a local clip, play or queue a program, seek, stop, show or clear
+//! or queue a clip (a local file or a Jellyfin item), play or queue a program, seek, stop, show or clear
 //! an overlay, and show or clear the channel banner. It says nothing about
 //! MPV. [`MpvPlayer`] turns these into commands for a real MPV process (see
 //! the [`mpv`] module); [`FakePlayer`] records them so tests can check the
@@ -53,8 +53,8 @@ pub mod mpv;
 mod stream;
 
 use std::fmt;
-use std::path::Path;
 
+use crate::clips::ClipSource;
 pub use crate::config::Picture;
 use crate::library::MediaId;
 
@@ -202,13 +202,12 @@ pub trait Player {
     /// place of the card's own.
     fn show_slate(&mut self, slate: Slate) -> Result<(), PlayerError>;
 
-    /// Replaces what is on screen with the local clip at `path`, and drops
-    /// anything queued.
-    fn play_clip(&mut self, path: &Path) -> Result<(), PlayerError>;
+    /// Replaces what is on screen with `clip`, and drops anything queued.
+    fn play_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError>;
 
     /// As [`Player::play_clip`], but the clip starts again each time it ends,
     /// until something replaces it: for a clip shorter than its event.
-    fn loop_clip(&mut self, path: &Path) -> Result<(), PlayerError>;
+    fn loop_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError>;
 
     /// Queues a program behind the current item. It will play `media` from
     /// `stream`, starting `start_ms` into the media. The stream was looked up
@@ -229,12 +228,12 @@ pub trait Player {
         start_ms: u64,
     ) -> Result<(), PlayerError>;
 
-    /// Queues the local clip at `path` behind the current item.
-    fn queue_clip(&mut self, path: &Path) -> Result<(), PlayerError>;
+    /// Queues `clip` behind the current item.
+    fn queue_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError>;
 
     /// As [`Player::queue_clip`], but the clip loops as in
     /// [`Player::loop_clip`] once it starts.
-    fn queue_looping_clip(&mut self, path: &Path) -> Result<(), PlayerError>;
+    fn queue_looping_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError>;
 
     /// Moves the item on screen to `position_ms` into the media.
     fn seek(&mut self, position_ms: u64) -> Result<(), PlayerError>;

@@ -237,7 +237,7 @@ fn mpv_is_restarted_when_it_dies_or_hangs() {
     let mut player = MpvPlayer::start(config(&dir, vec![])).unwrap();
     let mut probe = Probe::open(&dir);
 
-    player.play_clip(&clip).unwrap();
+    player.play_clip(&clip.clone().into()).unwrap();
     sleep(Duration::from_secs(3));
     let position = probe.get("time-pos").as_f64().unwrap_or(-1.0);
     println!(
@@ -264,7 +264,7 @@ fn mpv_is_restarted_when_it_dies_or_hangs() {
 
         // The tuner would tune again here; the player must play at once.
         let mut probe = Probe::open(&dir);
-        player.play_clip(&clip).unwrap();
+        player.play_clip(&clip.clone().into()).unwrap();
         sleep(Duration::from_secs(3));
         let position = probe.get("time-pos").as_f64().unwrap_or(-1.0);
         println!("{how:<16}: after restart time-pos {position:.1}s");
@@ -359,7 +359,7 @@ fn jellyfin_urls_play_in_mpv() {
 
             let mut player = MpvPlayer::start(config(&dir, vec![])).unwrap();
             let mut probe = Probe::open(&dir);
-            player.play_clip(&clip).unwrap();
+            player.play_clip(&clip.clone().into()).unwrap();
             let queued = Instant::now();
             let media = MediaId::new(id);
             let stream = resolver(&media, START_MS).expect("Jellyfin can play the program");
@@ -515,7 +515,7 @@ fn standby_card_and_crt_cost_on_the_pi() {
             let dir = run_dir("video");
             let mut player = MpvPlayer::start(config(&dir, filters)).unwrap();
             let mut probe = Probe::open(&dir);
-            player.play_clip(&sample(file)).unwrap();
+            player.play_clip(&sample(file).into()).unwrap();
             sleep(Duration::from_secs(4));
             let m = measure(&mut player, &mut probe, hold);
             let hw = probe.get("hwdec-current");

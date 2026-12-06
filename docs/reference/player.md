@@ -1,6 +1,6 @@
 # Player
 
-The `Player` trait in `src/player/` is the screen as the tuner and the run loop see it: show static, the stand-by card or a slate, play or queue a local clip, play or queue a program, seek, stop, show or clear an overlay, and show or clear the channel banner. `MpvPlayer` also applies the display filters. `FakePlayer` records these for tests. `MpvPlayer` in `src/player/mpv/` sends them to a real MPV process over its JSON IPC socket.
+The `Player` trait in `src/player/` is the screen as the tuner and the run loop see it: show static, the stand-by card or a slate, play or queue a clip (a local file or a Jellyfin item), play or queue a program, seek, stop, show or clear an overlay, and show or clear the channel banner. `MpvPlayer` also applies the display filters. `FakePlayer` records these for tests. `MpvPlayer` in `src/player/mpv/` sends them to a real MPV process over its JSON IPC socket.
 
 ## Starting MPV
 
@@ -32,10 +32,10 @@ Hardware decoding: `--hwdec=drm,v4l2m2m` asks for the Pi's H.265 decoder, then i
 | --- | --- |
 | `show_static` | `loadfile <static_source> replace` with `loop-file=inf` |
 | `show_standby` | writes `standby.ass` to the runtime directory, `set_property glsl-shaders [...]` with the card's shaders if MPV has others, then `loadfile <standby_source> replace` with `loop-file=inf`, `sub-files-append=<runtime_dir>/standby.ass`, `blend-subtitles=yes` and `secondary-sub-ass-override=no` |
-| `play_clip(path)` | `loadfile <absolute path> replace` |
+| `play_clip(clip)` | a local clip: `loadfile <absolute path> replace`; a Jellyfin clip: `set_property http-header-fields [...]`, then `loadfile <stream URL> replace` |
 | `queue_program(media, start_ms)` | `set_property http-header-fields [...]`, then `loadfile <url> append` with `start=<seconds>` and `sid=no`, so a program never shows a subtitle track from its file |
 | `play_program(media, start_ms)` | the same with `loadfile <url> replace` |
-| `queue_clip(path)` | `loadfile <absolute path> append` |
+| `queue_clip(clip)` | the same with `append` |
 | `seek(position_ms)` | `seek <seconds> absolute` |
 | `stop` | `stop` |
 | `show_overlay(id, overlay)` | writes the BGRA pixels to `overlay-<id>.bgra` in the runtime directory, then `overlay-add <id> <x> <y> <file> 0 bgra <w> <h> <w*4>` |
@@ -136,6 +136,12 @@ The headers, such as `Authorization: MediaBrowser Token="KEY"`, are sent through
 `http-header-fields` is one global MPV property, not a setting of one playlist entry. While it is set, MPV sends the headers with every HTTP request it makes, including requests for the item already on screen. Today that is safe because every program comes from Jellyfin and at most one program is queued at a time, and static and clips are not HTTP, so the headers only ever reach the Jellyfin server. A resolver that returns streams from another server, or a change that queues more than one program, must revisit this. `Stream`'s debug output shows header names only, and error messages name the MPV command but not its arguments.
 
 The headers cannot be the playlist entry's own option. With `--prefetch-playlist=yes`, MPV 0.41 opened the prefetched stream without the entry's `http-header-fields`. ADR 0001 suggested a config file passed with `--include`. The property keeps the key off the disk as well as out of the process list.
+
+## Jellyfin clips
+
+A clip is a `ClipSource`: a local file or a Jellyfin item id. `MpvPlayer::with_jellyfin(base_url, authorization)` gives the player the Jellyfin address and the `Authorization` header value; `surfcult run` sets it. A Jellyfin clip plays from `<base_url>/Videos/<id>/stream?static=true`, the file as stored, with the header set as for a program. No `PlaybackInfo` is asked for: clips are short, play from the start and are never transcoded, so a clip is queued without a network round trip. A clip id with anything but letters, digits and `-`, or a Jellyfin clip without `with_jellyfin`, is refused with an error. A Jellyfin clip that does not open is reported as `PlayerEvent::Failed`, as a missing local file is. `FakePlayer` records the `ClipSource`.
+
+Because the header property is global, playing a Jellyfin clip and then at once queueing a stream without headers (a live channel's stream or past broadcast) clears the header before MPV may have opened the clip. Keep the tune-in pool, which live channels use, local.
 
 ## Songs
 

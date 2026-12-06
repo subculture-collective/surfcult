@@ -6,7 +6,7 @@ use chrono::{TimeZone, Utc};
 use super::blocks::{Span, spans};
 use super::breaks::cut_points;
 use super::*;
-use crate::clips::{Clip, Pool as ClipPool};
+use crate::clips::{Clip, ClipSource, Pool as ClipPool};
 use crate::config::{
     Block, Breaks, Channel, ClipKind, Day, Interlude, Lineup, Mode, Offline, Plan, PoolUse,
     Rotation, Source, Tz, WeightedPool, WeightedSource,
@@ -910,7 +910,7 @@ const SECOND: u64 = 1_000;
 
 fn clip(name: &str, seconds: u64) -> Clip {
     Clip {
-        path: PathBuf::from(format!("/clips/{name}.mp4")),
+        source: ClipSource::File(PathBuf::from(format!("/clips/{name}.mp4"))),
         duration: Duration::from_secs(seconds),
     }
 }
@@ -1104,6 +1104,35 @@ fn a_break_uses_whole_clips_and_pads_the_rest() {
 }
 
 #[test]
+fn a_jellyfin_pool_fills_a_break_with_whole_clips_under_their_ids() {
+    let items = [item("show", 20)];
+    let jellyfin = |id: &str, seconds| Clip {
+        source: ClipSource::Jellyfin(MediaId::new(id)),
+        duration: Duration::from_secs(seconds),
+    };
+    let ads = [jellyfin("a1", 50), jellyfin("b2", 50), jellyfin("c3", 50)];
+    let pad = [clip("slate", 30)];
+    let params = with_breaks(Mode::Sequential, plan(10, 120, &ads, &pad));
+
+    let out = generate(&params, &single(&items), &Resume::default(), 0, 1).unwrap();
+
+    let brk: Vec<(&str, i64, EventKind)> = out
+        .events
+        .iter()
+        .filter(|e| e.kind != EventKind::Program)
+        .map(|e| (e.media_id.as_str(), e.end_ms - e.start_ms, e.kind))
+        .collect();
+    assert_eq!(
+        brk,
+        [
+            ("a1", 50_000, EventKind::Break),
+            ("b2", 50_000, EventKind::Break),
+            (clip_id("slate").as_str(), 20_000, EventKind::Filler),
+        ]
+    );
+}
+
+#[test]
 fn a_short_filler_pool_pads_with_its_longest_clip() {
     let items = [item("show", 20)];
     let pad = [clip("ident", 5), clip("slate", 10), clip("other", 10)];
@@ -1121,7 +1150,7 @@ fn a_short_filler_pool_pads_with_its_longest_clip() {
 fn a_clip_length_is_rounded_up_to_a_whole_millisecond() {
     let items = [item("show", 20)];
     let ads = [Clip {
-        path: PathBuf::from("/clips/odd.mp4"),
+        source: ClipSource::File(PathBuf::from("/clips/odd.mp4")),
         duration: Duration::from_micros(29_970_100),
     }];
     let params = with_breaks(Mode::Sequential, plan(10, 30, &ads, &[]));

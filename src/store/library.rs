@@ -10,10 +10,12 @@
 //! (`jellyfin::sync`) is what fills it.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
-use rusqlite::{ToSql, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
 
 use super::{Store, StoreError};
+use crate::clips::{JellyfinFolder, JellyfinItem};
 use crate::library::{
     AudioStream, Chapter, Collection, ItemQuery, Known, Label, LibraryChanges, MediaId, MediaItem,
     MediaKind, MediaSource, Plays, SeriesEpisode, SourceError, VideoStream, reconcile,
@@ -48,6 +50,30 @@ impl Store {
         collections: &[Collection],
         synced_at_ms: i64,
     ) -> Result<LibraryChanges, StoreError> {
+        self.replace_library_with(entries, collections, None, synced_at_ms)
+    }
+
+    /// As [`replace_library`](Self::replace_library), and in the same
+    /// transaction replaces the stored Jellyfin clip folders with `clips`
+    /// ([`Store::jellyfin_clips`]).
+    pub fn replace_library_and_clips(
+        &mut self,
+        entries: &[LibraryEntry],
+        collections: &[Collection],
+        clips: &[JellyfinFolder],
+        synced_at_ms: i64,
+    ) -> Result<LibraryChanges, StoreError> {
+        self.replace_library_with(entries, collections, Some(clips), synced_at_ms)
+    }
+
+    /// Replaces the library and, with `clips`, the Jellyfin clip folders.
+    fn replace_library_with(
+        &mut self,
+        entries: &[LibraryEntry],
+        collections: &[Collection],
+        clips: Option<&[JellyfinFolder]>,
+        synced_at_ms: i64,
+    ) -> Result<LibraryChanges, StoreError> {
         validate(entries, collections)?;
         let action = "replacing the library cache";
         // IMMEDIATE takes the write lock before the cache is read, so another
@@ -67,9 +93,78 @@ impl Store {
         for (position, collection) in collections.iter().enumerate() {
             insert_collection(&tx, position, collection)?;
         }
+        if let Some(clips) = clips {
+            replace_jellyfin_clips(&tx, clips)?;
+        }
         record_sync(&tx, synced_at_ms)?;
         tx.commit().map_err(StoreError::database(action))?;
         Ok(changes)
+    }
+
+    /// The Jellyfin clip folders the last sync stored, each with its videos
+    /// in order. Empty before a sync with Jellyfin pools.
+    pub fn jellyfin_clips(&self) -> Result<Vec<JellyfinFolder>, StoreError> {
+        let action = "reading the Jellyfin clips";
+        let mut folders: Vec<JellyfinFolder> = Vec::new();
+        let mut statement = self
+            .conn
+            .prepare("SELECT folder, problem FROM jellyfin_clip_folders ORDER BY folder")
+            .map_err(StoreError::database(action))?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))
+            .map_err(StoreError::database(action))?;
+        for row in rows {
+            let (folder, problem) = row.map_err(StoreError::database(action))?;
+            folders.push(JellyfinFolder {
+                folder,
+                problem,
+                items: Vec::new(),
+            });
+        }
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT folder, id, name, duration_ns FROM jellyfin_clips
+                 ORDER BY folder, position",
+            )
+            .map_err(StoreError::database(action))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .map_err(StoreError::database(action))?;
+        for row in rows {
+            let (folder, id, name, duration_ns) = row.map_err(StoreError::database(action))?;
+            let Some(found) = folders.iter_mut().find(|f| f.folder == folder) else {
+                continue;
+            };
+            found.items.push(JellyfinItem {
+                id: MediaId::new(id),
+                name,
+                duration: duration_ns
+                    .and_then(|ns| u64::try_from(ns).ok())
+                    .map(Duration::from_nanos),
+            });
+        }
+        Ok(folders)
+    }
+
+    /// The name of the stored Jellyfin clip `id`: its path in Jellyfin.
+    /// `None` when no stored clip has that id.
+    pub fn jellyfin_clip_name(&self, id: &MediaId) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT name FROM jellyfin_clips WHERE id = ?1 LIMIT 1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::database("reading a Jellyfin clip"))
     }
 
     /// Every cached item in sync order. Empty before the first sync.
@@ -714,6 +809,53 @@ fn insert_entry(
         for (i, name) in names.iter().enumerate() {
             label
                 .execute(params![item.id.as_str(), kind, i as i64, name])
+                .map_err(StoreError::database(action))?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the stored Jellyfin clip folders and writes `folders`. A folder
+/// named twice is written once, and so is a clip whose length does not fit.
+fn replace_jellyfin_clips(
+    tx: &Transaction<'_>,
+    folders: &[JellyfinFolder],
+) -> Result<(), StoreError> {
+    let action = "replacing the Jellyfin clips";
+    // The clips go with their folders.
+    tx.execute("DELETE FROM jellyfin_clip_folders", [])
+        .map_err(StoreError::database(action))?;
+    let mut folder_row = tx
+        .prepare_cached(
+            "INSERT INTO jellyfin_clip_folders (folder, problem) VALUES (?1, ?2)
+             ON CONFLICT (folder) DO NOTHING",
+        )
+        .map_err(StoreError::database(action))?;
+    let mut clip_row = tx
+        .prepare_cached(
+            "INSERT INTO jellyfin_clips (folder, position, id, name, duration_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .map_err(StoreError::database(action))?;
+    for folder in folders {
+        let added = folder_row
+            .execute(params![folder.folder, folder.problem])
+            .map_err(StoreError::database(action))?;
+        if added == 0 {
+            continue;
+        }
+        for (position, item) in folder.items.iter().enumerate() {
+            let duration_ns = item
+                .duration
+                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+            clip_row
+                .execute(params![
+                    folder.folder,
+                    position as i64,
+                    item.id.as_str(),
+                    item.name,
+                    duration_ns
+                ])
                 .map_err(StoreError::database(action))?;
         }
     }

@@ -4,9 +4,12 @@
 //! new ones between versions; serde ignores what is not named here, and every
 //! field except an item's `Id` may be absent or `null`.
 
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::clips::JellyfinItem;
 use crate::library::{
     AudioStream, Chapter, MediaId, MediaItem, MediaKind, SeriesEpisode, VideoStream,
 };
@@ -104,6 +107,44 @@ pub(super) struct RawCollection {
 #[serde(rename_all = "PascalCase")]
 pub(super) struct RawChild {
     pub id: String,
+}
+
+/// A child of a library or folder, when looking for a clip folder by name.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct RawFolder {
+    pub id: String,
+    pub name: Option<String>,
+    pub is_folder: Option<bool>,
+}
+
+/// A video in a clip folder.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawClip {
+    id: String,
+    name: Option<String>,
+    path: Option<String>,
+    run_time_ticks: Option<i64>,
+}
+
+/// A video of a clip folder, with Jellyfin's length for it if it has a
+/// positive one. `None` for JSON without the shape of an item.
+pub(super) fn parse_clip(value: Value) -> Option<JellyfinItem> {
+    let raw = serde_json::from_value::<RawClip>(value).ok()?;
+    let duration = raw
+        .run_time_ticks
+        .and_then(|ticks| u64::try_from(ticks).ok())
+        .filter(|ticks| *ticks > 0)
+        .map(|ticks| Duration::from_nanos(ticks.saturating_mul(100)));
+    let name = non_empty(raw.path)
+        .or_else(|| non_empty(raw.name))
+        .unwrap_or_else(|| raw.id.clone());
+    Some(JellyfinItem {
+        id: MediaId::new(raw.id),
+        name,
+        duration,
+    })
 }
 
 /// What became of one item in a page.
