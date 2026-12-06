@@ -45,7 +45,7 @@ With the rebuilt FFmpeg, both sources play with the CRT shader and no dropped fr
 
 #### Remote keys
 
-`KeyEvent.getScanCode()` gives the Linux key code, so the Rust side can keep the `[keys]` table and its `KEY_*` names. The Fire TV remote sends Up 103 (`KEY_UP`), Down 108 (`KEY_DOWN`), Left 105 (`KEY_LEFT`), Right 106 (`KEY_RIGHT`) and OK 96, which is `KEY_KPENTER`. `KEY_KPENTER` is not among the `info` defaults, so OK would do nothing until it is added there. Back, Menu and Play/Pause are still to check.
+`KeyEvent.getScanCode()` gives the Linux key code, so the Rust side can keep the `[keys]` table and its `KEY_*` names. The Fire TV remote sends Up 103 (`KEY_UP`), Down 108 (`KEY_DOWN`), Left 105 (`KEY_LEFT`), Right 106 (`KEY_RIGHT`) and OK 96, which is `KEY_KPENTER`. Menu sends 139 (`KEY_MENU`) and Play/Pause 164 (`KEY_PLAYPAUSE`); both are surfcult defaults, for the menu and the guide. `KEY_KPENTER` is not among the `info` defaults, so OK would do nothing until it is added there. Back is not yet logged; Android's Back is `KEY_BACK`, a default.
 
 #### Black screen with `vo=gpu`
 
