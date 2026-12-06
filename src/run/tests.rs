@@ -22,7 +22,7 @@ use crate::input::FakeInput;
 use crate::library::{
     AudioStream, Collection, LibraryChanges, MediaId, MediaItem, MediaKind, VideoStream,
 };
-use crate::live::{FakeFeeds, FakeStatuses, Feed, FeedCall, LiveStatus};
+use crate::live::{FakeFeeds, FakeStatuses, FakeVods, Feed, FeedCall, LiveStatus, Vod, VodAnswer};
 use crate::overlay::{Banner, clock};
 use crate::player::{
     Command, FakePlayer, FakeStreams, Overlay, Picture, PlayerError, Slate, Stream, VideoArea,
@@ -2691,6 +2691,75 @@ fn an_ad_break_shows_a_card_for_its_length_then_the_stream_again() {
         commands.contains(&Command::ShowSlate(Slate::AdBreak)),
         "{commands:?}"
     );
+}
+
+#[test]
+fn an_offline_channel_with_vods_plays_its_past_broadcasts_until_it_is_live() {
+    let (mut rig, feeds) = Rig::live_with("offline = \"vods\"");
+    let vods = FakeVods::new();
+    rig.tv.set_vods(Box::new(vods.clone()));
+    hour_everywhere(&mut rig);
+    rig.start();
+    rig.go_live(T);
+    rig.tv.tune(9);
+    rig.step(T + 5_000);
+    rig.take();
+    let vod = |index, title: &str| VodAnswer {
+        channel: 9,
+        index,
+        vod: Some(Vod {
+            stream: Stream::new(format!("https://vod/{index}.m3u8")),
+            title: title.into(),
+        }),
+    };
+    let plays_vod = |commands: &[Command], index: usize| {
+        commands.iter().any(|c| {
+            matches!(c, Command::QueueProgram { media_id, start_ms: 0 }
+                if *media_id == MediaId::new(format!("vod-9-{index}")))
+        })
+    };
+
+    // Offline: the card, and the newest past broadcast is asked for once.
+    feeds.set(Feed::Offline);
+    rig.step(T + 6_000);
+    assert_eq!(rig.take()[0], Command::ShowSlate(Slate::OffAir));
+    rig.step(T + 7_000);
+    assert_eq!(vods.take_wanted(), [(9, "nine".to_string(), 0)]);
+
+    vods.answer(vod(0, "Last night"));
+    rig.step(T + 8_000);
+    assert!(plays_vod(&rig.take(), 0));
+    rig.fake().clip_ended();
+    rig.fake().program_started(0);
+    rig.step(T + 10_000);
+    let banner = rig.tv.banner_shown().unwrap();
+    assert_eq!(
+        (banner.title.as_str(), banner.times.as_str()),
+        ("Last night", "RERUN")
+    );
+
+    // It ends: the next older one.
+    rig.take();
+    rig.fake().program_ended();
+    rig.step(T + 20_000);
+    assert_eq!(rig.take()[0], Command::ShowSlate(Slate::OffAir));
+    assert_eq!(vods.take_wanted(), [(9, "nine".to_string(), 1)]);
+    // There is none: back to the newest.
+    vods.answer(VodAnswer {
+        channel: 9,
+        index: 1,
+        vod: None,
+    });
+    rig.step(T + 21_000);
+    assert_eq!(vods.take_wanted(), [(9, "nine".to_string(), 0)]);
+    vods.answer(vod(0, "Last night"));
+    rig.step(T + 22_000);
+    assert!(plays_vod(&rig.take(), 0));
+
+    // The stream goes live: it replaces the past broadcast.
+    feeds.set(live_stream());
+    rig.step(T + 23_000);
+    assert!(tune_clip_then_live(&rig.take()));
 }
 
 #[test]

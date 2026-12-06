@@ -127,7 +127,8 @@ between = { pool = "bumps" }
 # sign_off or picture. It needs streamlink on the Pi. While the stream is
 # offline it shows OFF AIR (`offline = "card"`, the default); with
 # `offline = "hide"`, Up, Down and the guide skip it, and its number still
-# tunes it.
+# tunes it; with `offline = "vods"` (Twitch channels only) it plays the
+# channel's recent past broadcasts, newest first, until it is live again.
 # [[channel]]
 # number = 40
 # name = "LOFI"

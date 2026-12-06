@@ -651,10 +651,19 @@ impl RawChannel {
         let offline = match self.offline.as_deref() {
             None | Some("card") => Offline::Card,
             Some("hide") => Offline::Hide,
+            Some("vods") => {
+                if crate::live::twitch_login(url).is_none() {
+                    problems.add(
+                        at("offline"),
+                        "\"vods\" needs a Twitch channel URL such as \"https://twitch.tv/name\"",
+                    );
+                }
+                Offline::Vods
+            }
             Some(other) => {
                 problems.add(
                     at("offline"),
-                    format!("{other:?} is not \"card\" or \"hide\""),
+                    format!("{other:?} is not \"card\", \"hide\" or \"vods\""),
                 );
                 Offline::Card
             }

@@ -85,7 +85,7 @@ use crate::input::{Input, Key};
 use crate::jellyfin::{JellyfinError, SyncReport};
 use crate::library::profile::needs_transcode;
 use crate::library::{MediaId, MediaSource};
-use crate::live::{LiveFeeds, LiveStatuses, NoStatuses, StreamlinkFeeds};
+use crate::live::{LiveFeeds, LiveStatuses, LiveVods, NoStatuses, NoVods, StreamlinkFeeds};
 use crate::overlay::{self, DEFAULT_BANNER_MS};
 use crate::paint::now_playing::NowPlaying;
 use crate::paint::watermark::Form;
@@ -224,6 +224,9 @@ pub struct Tv<P, I> {
     /// What the live channels show, for the guide and the banner: nothing
     /// known unless [`set_statuses`](Self::set_statuses) gave a source.
     statuses: Box<dyn LiveStatuses>,
+    /// Past broadcasts for live channels with `offline = "vods"`: none
+    /// unless [`set_vods`](Self::set_vods) gave a source.
+    vods: Box<dyn LiveVods>,
     clock_trusted: Box<dyn FnMut() -> bool>,
     settings: Settings,
     channel: Option<u32>,
@@ -329,6 +332,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             feeds: Box::new(StreamlinkFeeds::new(DEFAULT_STREAMLINK)),
             live: None,
             statuses: Box::new(NoStatuses),
+            vods: Box::new(NoVods),
             clock_trusted,
             settings,
             channel: None,
@@ -409,6 +413,12 @@ impl<P: Player, I: Input> Tv<P, I> {
         self.begin(now_ms, store);
     }
 
+    /// Takes live channels' past broadcasts from `vods`, such as a
+    /// [`VodWorker`](crate::live::VodWorker).
+    pub fn set_vods(&mut self, vods: Box<dyn LiveVods>) {
+        self.vods = vods;
+    }
+
     /// Asks for an upkeep and tunes the lowest channel without waiting for
     /// it. An [`Inline`] upkeep is done before the tune.
     fn begin(&mut self, now_ms: i64, store: &mut Store) {
@@ -446,6 +456,7 @@ impl<P: Player, I: Input> Tv<P, I> {
             && live.step(
                 now_ms,
                 self.feeds.as_mut(),
+                self.vods.as_mut(),
                 &mut self.tuner,
                 self.settings.timing.live_start_ms,
             )
@@ -772,13 +783,21 @@ impl<P: Player, I: Input> Tv<P, I> {
             self.picture = picture;
         }
         match self.channel_config(channel).map(|c| c.plan.clone()) {
-            Some(Plan::Live { url, quality, .. }) => {
+            Some(Plan::Live {
+                url,
+                quality,
+                offline,
+            }) => {
                 self.tuner.cancel();
                 self.statuses.check(channel);
+                let vods_login = (offline == Offline::Vods)
+                    .then(|| crate::live::twitch_login(&url))
+                    .flatten();
                 self.live = Some(Live::tune(
                     channel,
                     &url,
                     &quality,
+                    vods_login,
                     self.feeds.as_mut(),
                     self.tuner.player_mut(),
                 ));
@@ -896,6 +915,10 @@ impl<P: Player, I: Input> Tv<P, I> {
             if let Some(channel) = self.channel.and_then(|n| self.channel_config(n)) {
                 let tz = self.config.timezone;
                 let banner = match (&channel.plan, &self.live) {
+                    (Plan::Live { .. }, Some(live)) if live.rerun().is_some() => {
+                        let title = live.rerun().unwrap_or_default();
+                        overlay::rerun_banner(channel, title, now_ms, tz)
+                    }
                     (Plan::Live { .. }, Some(live)) => {
                         let status = self.statuses.status(channel.number);
                         overlay::live_banner(channel, status.as_ref(), live.off_air(), now_ms, tz)

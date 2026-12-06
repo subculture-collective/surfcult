@@ -97,6 +97,20 @@ pub fn live_banner(
     }
 }
 
+/// The banner of a live channel playing a past broadcast while the stream
+/// is offline: its title (`RERUN` when it has none) and `RERUN` where a
+/// program's times go.
+pub fn rerun_banner(channel: &Channel, title: &str, now_ms: i64, timezone: Tz) -> Banner {
+    Banner {
+        number: channel.number,
+        name: channel.name.clone(),
+        title: if title.is_empty() { "RERUN" } else { title }.to_string(),
+        times: "RERUN".into(),
+        clock: clock(now_ms, timezone),
+        next: String::new(),
+    }
+}
+
 /// What a live channel's guide cell says: the stream's title while it is
 /// live, `OFF AIR` while it is not, and `LIVE` before the first check or for
 /// a stream with no title.
