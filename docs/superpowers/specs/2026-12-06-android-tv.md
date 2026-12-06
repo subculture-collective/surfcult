@@ -12,6 +12,48 @@ Out of scope for the first version: the Play Store, phones and tablets, and runn
 
 Checked on Kvant on 2026-12-06 with NDK r27c and `cargo ndk -P 26 build --release --locked`: the crate builds unchanged for `aarch64-linux-android` and `armv7-linux-androideabi`. rusqlite (bundled SQLite), ureq with rustls, axum, tokio, rustix and tiny-skia all compile. Both ABIs matter, because many Android TV boxes run a 32-bit userspace on 64-bit chips.
 
+### Target device
+
+The target is a Fire TV television (`AFTMD001`, board `hazel`) at `10.0.0.71`, running Fire OS 7.7.1.8, which is Android 9 (API 28). It has an Amlogic chip with four Cortex-A55 cores, a Mali-G31 GPU with OpenGL ES 3.2, 2 GB of RAM and a 4K panel whose UI renders at 1920x1080. Its userspace is 32-bit only (`armeabi-v7a`), so the app ships 32-bit ARM code. ADB over the network is on.
+
+### Player spike, 2026-12-06
+
+`android/spike/` is a one-screen app built without Gradle (`build.sh`): a `SurfaceView`, libmpv and FFmpeg taken from the mpv-android `2026-09-17` armeabi-v7a release, and a Java copy of mpv-android's `MPVLib` class so its JNI library loads. It reads a URL and mpv options from `spike.txt` in its external files directory, and logs playback stats and key codes to logcat. `android/spike/ipc-probe/` is a small Rust client for mpv's IPC socket.
+
+Steady-state results after 12 seconds of warm-up, measured over 10 seconds with `vo=gpu`, `gpu-context=android` and synthetic test video:
+
+| Video | Options | Dropped frames | CPU (one core = 100%) |
+| --- | --- | --- | --- |
+| 1080p30 H.264, 8 Mb/s | `hwdec=mediacodec-copy` | 0 | 30% |
+| 1080p30 H.264 | `hwdec=mediacodec` (falls back to software with `vo=gpu`) | 0 | 121% |
+| 1080p30 H.264 | `mediacodec-copy`, `crt.glsl` | 0 | 50% |
+| 1080p30 H.264 | `profile=fast`, `mediacodec-copy`, `crt.glsl` | 0 | 40% |
+| 1080p24 HEVC, 6 Mb/s | `profile=fast`, `mediacodec-copy`, `crt.glsl` | 0 | 50% |
+| 480p30 H.264 | `profile=fast`, `mediacodec-copy`, `crt.glsl` | 0 | 34% |
+
+The first few seconds after start drop frames (up to 39 with the shader) while the shader compiles and the decoder starts.
+
+Over the IPC socket (`input-ipc-server` set to the app's files directory), `get_property glsl-shaders` returned the CRT shader, `current-vo` returned `gpu`, and `overlay-add` of a raw BGRA file succeeded. So `MpvPlayer` can drive an in-app mpv over the same protocol it uses on the Pi.
+
+#### The `lavfi` input
+
+mpv-android builds FFmpeg with `--disable-devices`, so its release has no `lavfi` input and `av://lavfi:` sources fail with `Unknown lavf format lavfi`. surfcult's static and stand-by card are such sources. Every other filter surfcult uses (`geq`, `drawbox`, `showcqt` and the rest) is in the release.
+
+The fix is FFmpeg rebuilt with `--enable-indev=lavfi`, replacing the release's FFmpeg libraries next to its `libmpv.so`. It must be the same FFmpeg commit the release used (`094a2f8a2a`, shown as `N-126627-g094a2f8a2a` in its libraries, not the `n9.0` tag); with a different one, `mpv_initialize` fails and mpv-android's JNI layer exits the app with status 1. `build.sh` takes the rebuilt libraries from `FFMPEG_LIBS`. The build ran with mpv-android's build scripts in a `debian:trixie` container on Kvant (`./buildall.sh -n --clean ffmpeg`, after a full build of its dependencies). The full libmpv build failed at fontconfig, which needs Meson 1.11 and Debian 13 ships 1.7; it is not needed while we reuse the release's libmpv.
+
+With the rebuilt FFmpeg, both sources play with the CRT shader and no dropped frames after start: the static (`STATIC_SOURCE`, 320x180 at 25 fps) at 43% CPU and the stand-by card's bars (`assets/standby/bars.lavfi`, 640x360 at 30 fps) at 62%.
+
+#### Remote keys
+
+`KeyEvent.getScanCode()` gives the Linux key code, so the Rust side can keep the `[keys]` table and its `KEY_*` names. The Fire TV remote sends Up 103 (`KEY_UP`), Down 108 (`KEY_DOWN`), Left 105 (`KEY_LEFT`), Right 106 (`KEY_RIGHT`) and OK 96, which is `KEY_KPENTER`. `KEY_KPENTER` is not among the `info` defaults, so OK would do nothing until it is added there. Back, Menu and Play/Pause are still to check.
+
+#### Open problems
+
+- `screencap` returns black while mpv plays, though it captures the home screen, so pictures must be checked on the TV. mpv's own `screenshot-to-file … window` does capture the rendered frame; it showed the test pattern, the CRT curvature and an `overlay-add` bitmap.
+- On the first run, the picture went black after about a minute while audio and decoding went on, and the compositor still showed the video layer receiving frames. mpv had picked a 10-bit surface (`RGBA_1010102`); `egl-output-format=rgba8` makes it 8-bit. Whether that fixes the black screen is not yet confirmed on the TV.
+
+### What ties surfcult to the Pi
+
 Everything that ties surfcult to the Pi already sits behind a trait or one child process:
 
 | Pi dependency | Where | Android replacement |
@@ -45,13 +87,12 @@ Local clip pools (ads, idents, filler) move to the app's external files director
 
 Each step ends in something that runs on a device.
 
-1. **Player spike.** Kotlin Activity with libmpv on a `SurfaceView`, `input-ipc-server` set, `vo=gpu`, `hwdec=mediacodec-copy`. Play a Jellyfin episode with the CRT shader and one overlay, sent over the socket by hand. This answers the largest risk: whether the target box decodes and shades 1080p fast enough.
+1. **Player spike.** Done for synthetic video, the static and the stand-by card (above). Left: the black-screen problem and a real Jellyfin episode.
 2. **Rust in the app.** Add a `cdylib` target and the JNI start function. `MpvPlayer::connect` joins an existing MPV instead of starting one; restarting MPV after a crash becomes a request to the Kotlin side. Probe with libmpv. Run the TV with remote input.
 3. **Live channels.** Choose between Twitch resolved in Rust and a remote streamlink. The ad-break card ([#136](https://github.com/subculture-collective/surfcult/pull/136)) reads streamlink's log today, so the Rust resolver would need its own ad detection from the playlist's ad markers.
 4. **Setup and packaging.** First-run screen, foreground service, launcher banner, signed release APK built in CI next to the aarch64 Pi binary.
 
 ## Open questions
 
-- Which device is the target? The hardware decoder and GPU decide whether `mediacodec-copy` plus shaders keeps up.
 - Does the Android TV app replace the Pi, or run next to it? Two TVs would want one schedule store and one web admin, which is a bigger change than this port.
 - Is sideloading enough, or does it need a store listing? A store listing brings review rules about background work and the LAN server.
