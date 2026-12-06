@@ -231,6 +231,40 @@ impl Session {
         self.append_clip(path, json!({ "loop-file": "inf" }))
     }
 
+    /// Plays the Jellyfin clip `stream` from its start in place of the
+    /// playlist, over and over with `looping`. Its headers are set as MPV's
+    /// global `http-header-fields` first, as for a program
+    /// ([`Session::queue_program`]).
+    pub(super) fn play_clip_stream(
+        &mut self,
+        stream: &Stream,
+        looping: bool,
+    ) -> Result<(), IpcError> {
+        self.set_headers(stream)?;
+        self.replace(&stream.url, clip_options(looping), Entry::Clip)
+    }
+
+    /// Queues the Jellyfin clip `stream` behind the current entry, to play
+    /// over and over with `looping` once it starts. Its headers are set as
+    /// in [`Session::play_clip_stream`].
+    pub(super) fn queue_clip_stream(
+        &mut self,
+        stream: &Stream,
+        looping: bool,
+    ) -> Result<(), IpcError> {
+        self.set_headers(stream)?;
+        let id = self.loadfile(&stream.url, "append", clip_options(looping))?;
+        self.entries.insert(id, Entry::Clip);
+        Ok(())
+    }
+
+    /// Sets `stream`'s HTTP headers as MPV's global `http-header-fields`.
+    fn set_headers(&mut self, stream: &Stream) -> Result<(), IpcError> {
+        let fields = header_fields(&stream.headers).map_err(IpcError::Rejected)?;
+        self.command(json!(["set_property", "http-header-fields", fields]))?;
+        Ok(())
+    }
+
     fn append_clip(&mut self, path: &Path, options: Value) -> Result<(), IpcError> {
         let path = clip_path(path)?;
         let id = self.loadfile(&path, "append", options)?;
@@ -617,6 +651,15 @@ fn program_entry(stream: &Stream, start_ms: u64, picture: Option<Picture>) -> (V
         started: false,
     };
     (options, entry)
+}
+
+/// The `loadfile` options of a clip: none, or with `looping` `loop-file`.
+fn clip_options(looping: bool) -> Value {
+    if looping {
+        json!({ "loop-file": "inf" })
+    } else {
+        json!({})
+    }
 }
 
 /// `path` made absolute, as the text MPV's `loadfile` takes.

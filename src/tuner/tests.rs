@@ -10,7 +10,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use super::*;
-use crate::clips::{ClipLibrary, ProbeError, Prober};
+use crate::clips::{ClipLibrary, ClipSource, ProbeError, Prober};
 use crate::config::InterstitialPool;
 use crate::library::{AudioStream, FakeMediaSource, MediaItem, MediaKind, VideoStream};
 use crate::player::{Command, FakePlayer, FakeStreams, VirtualClock};
@@ -21,7 +21,7 @@ const CHANNEL: u32 = 5;
 
 fn clip(name: &str, ms: u64) -> Clip {
     Clip {
-        path: PathBuf::from(format!("/clips/{name}")),
+        source: ClipSource::File(PathBuf::from(format!("/clips/{name}"))),
         duration: Duration::from_millis(ms),
     }
 }
@@ -166,7 +166,7 @@ impl Rig {
 }
 
 fn play(name: &str) -> Command {
-    Command::PlayClip(PathBuf::from(format!("/clips/{name}")))
+    Command::PlayClip(PathBuf::from(format!("/clips/{name}")).into())
 }
 
 fn queue(media: &str, start_ms: u64) -> Command {
@@ -314,7 +314,7 @@ fn clips_come_from_a_scanned_pool() {
     let library = ClipLibrary::scan(
         &[InterstitialPool {
             name: "tune-in".into(),
-            path: dir.path().to_path_buf(),
+            source: crate::config::PoolSource::Dir(dir.path().to_path_buf()),
             rotation: Default::default(),
             kind: crate::config::ClipKind::Filler,
             repeat_after: None,
@@ -331,7 +331,7 @@ fn clips_come_from_a_scanned_pool() {
     );
     rig.tune(CHANNEL, T);
     rig.at(T + 500);
-    let Command::PlayClip(path) = &rig.commands()[1] else {
+    let Command::PlayClip(ClipSource::File(path)) = &rig.commands()[1] else {
         panic!("expected a clip, got {:?}", rig.commands());
     };
     assert_eq!(path.file_name().unwrap(), "long.mp4");
@@ -346,13 +346,10 @@ fn clip_choice_is_the_shortest_that_is_long_enough_else_the_longest() {
         clip("d.mp4", 6_000),
     ];
     let name = |cost| {
-        choose_clip(&clips, cost)
-            .unwrap()
-            .path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
+        let ClipSource::File(path) = &choose_clip(&clips, cost).unwrap().source else {
+            panic!("a local clip");
+        };
+        path.file_name().unwrap().to_string_lossy().into_owned()
     };
     // A clip exactly as long as the cost is long enough; ties go to the first.
     assert_eq!(name(1_000), "a.mp4");
@@ -365,8 +362,8 @@ fn clip_choice_is_the_shortest_that_is_long_enough_else_the_longest() {
     // Of equal longest clips the first wins.
     let equal = vec![clip("x.mp4", 2_000), clip("y.mp4", 2_000)];
     assert_eq!(
-        choose_clip(&equal, 9_000).unwrap().path,
-        PathBuf::from("/clips/x.mp4")
+        choose_clip(&equal, 9_000).unwrap().source,
+        ClipSource::File(PathBuf::from("/clips/x.mp4"))
     );
 }
 

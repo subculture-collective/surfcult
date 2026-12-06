@@ -49,7 +49,12 @@ pub(super) fn write_fetched(
     fetched: &FetchedLibrary,
     synced_at_ms: i64,
 ) -> Result<SyncReport, JellyfinError> {
-    let changes = store.replace_library(&fetched.entries, &fetched.collections, synced_at_ms)?;
+    let changes = store.replace_library_and_clips(
+        &fetched.entries,
+        &fetched.collections,
+        &fetched.clips,
+        synced_at_ms,
+    )?;
     Ok(SyncReport {
         items: fetched.entries.len(),
         collections: fetched.collections.len(),

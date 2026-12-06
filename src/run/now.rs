@@ -4,8 +4,9 @@
 //! The owner's check against the TV: it reads the store read-only and never
 //! asks Jellyfin. For a program the line has its title, its local start and
 //! end (the whole program, breaks included) and the live position in the
-//! media; for a break, filler or ident clip the clip's file name, the
-//! event's times and the position in the clip.
+//! media; for a break, filler or ident clip the clip's file name (for a
+//! Jellyfin clip, that of its path in Jellyfin), the event's times and the
+//! position in the clip.
 
 use std::path::Path;
 
@@ -100,7 +101,17 @@ fn on_now(channel: u32, store: &Store, now_ms: i64, tz: Tz) -> String {
                 EventKind::Filler => "filler",
                 EventKind::Ident | EventKind::Program => "ident",
             };
-            let file = Path::new(event.media_id.as_str()).file_name().map_or_else(
+            // A Jellyfin clip's id never starts with `/`; its file name is
+            // that of its stored path.
+            let path = match event.media_id.as_str() {
+                id if id.starts_with('/') => id.to_string(),
+                _ => store
+                    .jellyfin_clip_name(&event.media_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| event.media_id.to_string()),
+            };
+            let file = Path::new(&path).file_name().map_or_else(
                 || event.media_id.to_string(),
                 |name| name.to_string_lossy().into_owned(),
             );

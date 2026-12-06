@@ -2,12 +2,49 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::config::PoolSource;
+use crate::library::MediaId;
+
+/// Where a clip plays from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ClipSource {
+    /// A local file, by its canonical path: absolute, with symlinks
+    /// resolved.
+    File(PathBuf),
+    /// A Jellyfin item, by its id. The player streams the file as stored.
+    Jellyfin(MediaId),
+}
+
+impl fmt::Display for ClipSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(path) => write!(f, "{}", path.display()),
+            Self::Jellyfin(id) => write!(f, "Jellyfin item {id}"),
+        }
+    }
+}
+
+impl From<PathBuf> for ClipSource {
+    fn from(path: PathBuf) -> Self {
+        Self::File(path)
+    }
+}
+
 /// One playable clip in a pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Clip {
-    /// The canonical path: absolute, with symlinks resolved.
-    pub path: PathBuf,
+    pub source: ClipSource,
     pub duration: Duration,
+}
+
+impl Clip {
+    /// A local clip at the canonical `path`.
+    pub fn file(path: impl Into<PathBuf>, duration: Duration) -> Self {
+        Self {
+            source: ClipSource::File(path.into()),
+            duration,
+        }
+    }
 }
 
 /// Why a file or directory in a pool was left out.
@@ -20,8 +57,12 @@ pub enum IssueKind {
     /// The entry resolves to a place outside the pool directory, for example
     /// through a symlink.
     OutsidePool,
-    /// ffprobe could not read the file or found no positive duration.
+    /// ffprobe could not read the file or found no positive duration, or
+    /// Jellyfin has no length for the item yet.
     Probe(String),
+    /// The pool's Jellyfin library or folder was not found, or the pool has
+    /// not been synced from Jellyfin yet. The pool is empty.
+    Jellyfin(String),
 }
 
 impl fmt::Display for IssueKind {
@@ -30,7 +71,7 @@ impl fmt::Display for IssueKind {
             Self::Directory(why) => write!(f, "cannot read the pool directory: {why}"),
             Self::Unreadable(why) => write!(f, "cannot resolve the path: {why}"),
             Self::OutsidePool => f.write_str("resolves outside the pool directory"),
-            Self::Probe(why) => f.write_str(why),
+            Self::Probe(why) | Self::Jellyfin(why) => f.write_str(why),
         }
     }
 }
@@ -39,6 +80,8 @@ impl fmt::Display for IssueKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
     pub pool: String,
+    /// The file or directory; for a Jellyfin pool, the item's path in
+    /// Jellyfin or the pool's folder.
     pub path: PathBuf,
     pub kind: IssueKind,
 }
@@ -49,25 +92,36 @@ impl fmt::Display for Issue {
     }
 }
 
-/// A named directory and the clips found in it by the last scan.
+/// A named directory or Jellyfin folder and the clips found in it by the
+/// last scan or sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pool {
     name: String,
-    dir: PathBuf,
+    source: PoolSource,
     clips: Vec<Clip>,
     issues: Vec<Issue>,
 }
 
 impl Pool {
+    /// A pool of the local directory `dir`.
     pub fn new(
         name: impl Into<String>,
         dir: impl Into<PathBuf>,
         clips: Vec<Clip>,
         issues: Vec<Issue>,
     ) -> Self {
+        Self::with_source(name, PoolSource::Dir(dir.into()), clips, issues)
+    }
+
+    pub fn with_source(
+        name: impl Into<String>,
+        source: PoolSource,
+        clips: Vec<Clip>,
+        issues: Vec<Issue>,
+    ) -> Self {
         Self {
             name: name.into(),
-            dir: dir.into(),
+            source,
             clips,
             issues,
         }
@@ -77,13 +131,18 @@ impl Pool {
         &self.name
     }
 
-    /// The directory as configured.
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    /// Where the clips come from, as configured.
+    pub fn source(&self) -> &PoolSource {
+        &self.source
     }
 
-    /// The clips, sorted by file name. The order is the same on every scan of
-    /// the same files.
+    /// The directory as configured; `None` for a Jellyfin pool.
+    pub fn dir(&self) -> Option<&Path> {
+        self.source.dir()
+    }
+
+    /// The clips, sorted by file name, or for a Jellyfin pool in Jellyfin's
+    /// name order. The order is the same on every scan of the same files.
     pub fn clips(&self) -> &[Clip] {
         &self.clips
     }

@@ -239,7 +239,7 @@ impl Live {
 
     fn play<P: Player>(&mut self, stream: &Stream, tuner: &mut Tuner<P>, live_start_ms: u64) {
         self.stream = Some(stream.clone());
-        let clip = tuner.tune_in_clip(live_start_ms).map(|c| c.path.clone());
+        let clip = tuner.tune_in_clip(live_start_ms).map(|c| c.source.clone());
         let media = MediaId::new(format!("live-{}", self.channel));
         let player = tuner.player_mut();
         let played = match &clip {
@@ -298,7 +298,7 @@ impl Live {
     }
 
     fn play_vod<P: Player>(&mut self, vod: &Vod, tuner: &mut Tuner<P>, live_start_ms: u64) {
-        let clip = tuner.tune_in_clip(live_start_ms).map(|c| c.path.clone());
+        let clip = tuner.tune_in_clip(live_start_ms).map(|c| c.source.clone());
         let media = MediaId::new(format!("vod-{}-{}", self.channel, self.vod_index));
         let player = tuner.player_mut();
         let played = match &clip {

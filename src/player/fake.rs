@@ -1,9 +1,9 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::{Overlay, Picture, Player, PlayerError, PlayerEvent, Slate, Stream, VideoArea};
+use crate::clips::ClipSource;
 use crate::library::MediaId;
 
 /// A clock that only moves when a test moves it. Clones share the time, so
@@ -32,7 +32,7 @@ pub enum Command {
     ShowStatic,
     ShowStandby,
     ShowSlate(Slate),
-    PlayClip(PathBuf),
+    PlayClip(ClipSource),
     QueueProgram {
         media_id: MediaId,
         start_ms: u64,
@@ -41,9 +41,9 @@ pub enum Command {
         media_id: MediaId,
         start_ms: u64,
     },
-    QueueClip(PathBuf),
-    LoopClip(PathBuf),
-    QueueLoopingClip(PathBuf),
+    QueueClip(ClipSource),
+    LoopClip(ClipSource),
+    QueueLoopingClip(ClipSource),
     Seek(u64),
     Stop,
     /// The overlay's place and size; the pixels are not recorded.
@@ -188,8 +188,8 @@ impl Player for FakePlayer {
         self.record(Command::ShowSlate(slate))
     }
 
-    fn play_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.record(Command::PlayClip(path.to_path_buf()))
+    fn play_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.record(Command::PlayClip(clip.clone()))
     }
 
     fn queue_program(
@@ -216,16 +216,16 @@ impl Player for FakePlayer {
         })
     }
 
-    fn queue_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.record(Command::QueueClip(path.to_path_buf()))
+    fn queue_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.record(Command::QueueClip(clip.clone()))
     }
 
-    fn loop_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.record(Command::LoopClip(path.to_path_buf()))
+    fn loop_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.record(Command::LoopClip(clip.clone()))
     }
 
-    fn queue_looping_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.record(Command::QueueLoopingClip(path.to_path_buf()))
+    fn queue_looping_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.record(Command::QueueLoopingClip(clip.clone()))
     }
 
     fn seek(&mut self, position_ms: u64) -> Result<(), PlayerError> {
@@ -299,6 +299,8 @@ impl Player for FakePlayer {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -308,14 +310,18 @@ mod tests {
         player.show_static().unwrap();
         player.show_standby().unwrap();
         clock.set(1_500);
-        player.play_clip(Path::new("/clips/a.mp4")).unwrap();
+        player
+            .play_clip(&PathBuf::from("/clips/a.mp4").into())
+            .unwrap();
         player
             .queue_program(&MediaId::new("m"), &Stream::new("m"), 4_000)
             .unwrap();
         player
             .play_program(&MediaId::new("n"), &Stream::new("n"), 5_000)
             .unwrap();
-        player.queue_clip(Path::new("/clips/b.mp4")).unwrap();
+        player
+            .queue_clip(&PathBuf::from("/clips/b.mp4").into())
+            .unwrap();
         player.seek(9_000).unwrap();
         player.stop().unwrap();
         let overlay = Overlay {
@@ -332,7 +338,10 @@ mod tests {
         let expected = [
             (1_000, Command::ShowStatic),
             (1_000, Command::ShowStandby),
-            (1_500, Command::PlayClip(PathBuf::from("/clips/a.mp4"))),
+            (
+                1_500,
+                Command::PlayClip(PathBuf::from("/clips/a.mp4").into()),
+            ),
             (
                 1_500,
                 Command::QueueProgram {
@@ -347,7 +356,10 @@ mod tests {
                     start_ms: 5_000,
                 },
             ),
-            (1_500, Command::QueueClip(PathBuf::from("/clips/b.mp4"))),
+            (
+                1_500,
+                Command::QueueClip(PathBuf::from("/clips/b.mp4").into()),
+            ),
             (1_500, Command::Seek(9_000)),
             (1_500, Command::Stop),
             (

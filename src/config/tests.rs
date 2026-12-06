@@ -284,6 +284,52 @@ fn rejects_duplicate_pool_names() {
     assert_eq!(fields(&text), vec!["interstitial_pool[1].name"]);
 }
 
+#[test]
+fn a_pool_can_name_a_jellyfin_folder_instead_of_a_directory() {
+    let text = with_channel(PLAIN).replace(
+        "path = \"/clips/ads\"",
+        "jellyfin = \"Interstitials/commercials-90s\"",
+    );
+    let config = Config::parse(&text).unwrap();
+    assert_eq!(
+        config.pools[0].source,
+        PoolSource::Jellyfin("Interstitials/commercials-90s".into())
+    );
+    assert_eq!(config.pools[0].source.dir(), None);
+    let local = Config::parse(&with_channel(PLAIN)).unwrap();
+    assert_eq!(local.pools[0].source, PoolSource::Dir("/clips/ads".into()));
+}
+
+#[test]
+fn a_pool_needs_exactly_one_of_path_and_jellyfin() {
+    let both = with_channel(PLAIN).replace(
+        "path = \"/clips/ads\"",
+        "path = \"/clips/ads\"\njellyfin = \"Interstitials\"",
+    );
+    assert_eq!(fields(&both), ["interstitial_pool[0].jellyfin"]);
+    let neither = with_channel(PLAIN).replace("path = \"/clips/ads\"", "");
+    assert_eq!(fields(&neither), ["interstitial_pool[0].path"]);
+    for folder in [
+        "",
+        "Interstitials/",
+        "/commercials-90s",
+        "Interstitials//ads",
+    ] {
+        let text =
+            with_channel(PLAIN).replace("path = \"/clips/ads\"", &format!("jellyfin = {folder:?}"));
+        assert_eq!(
+            fields(&text),
+            ["interstitial_pool[0].jellyfin"],
+            "{folder:?}"
+        );
+    }
+    let shown = Config::parse(&neither).unwrap_err().to_string();
+    assert!(
+        shown.starts_with("interstitial_pool[0].path: missing"),
+        "{shown}"
+    );
+}
+
 /// `with_channel` with `pool_keys` added to the `ads` pool and `breaks`
 /// set from the inline table body `breaks`, plus an `idents` pool.
 fn with_break_settings(pool_keys: &str, breaks: &str) -> String {

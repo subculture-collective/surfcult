@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use super::rng::{self, SplitMix64};
-use crate::clips::Clip;
+use crate::clips::{Clip, ClipSource};
 use crate::config::Rotation as Order;
 use crate::library::{MediaId, MediaItem};
 use crate::timeline::EventKind;
@@ -116,10 +116,14 @@ pub(super) struct Piece {
     pub kind: EventKind,
 }
 
-/// The media id a clip is scheduled under: its canonical path as text.
-/// `None` for a path that is not valid UTF-8, which is left out.
+/// The media id a clip is scheduled under: a local clip's canonical path as
+/// text, which starts with `/`, or a Jellyfin clip's item id, which never
+/// does. `None` for a path that is not valid UTF-8, which is left out.
 pub fn clip_media_id(clip: &Clip) -> Option<MediaId> {
-    clip.path.to_str().map(MediaId::new)
+    match &clip.source {
+        ClipSource::File(path) => path.to_str().map(MediaId::new),
+        ClipSource::Jellyfin(id) => Some(id.clone()),
+    }
 }
 
 /// A clip's length in whole milliseconds, rounded up so its event is never
@@ -646,7 +650,7 @@ mod tests {
     #[test]
     fn rewinding_restores_the_airings_recorded_and_forgotten_since_the_mark() {
         let clips = ["a", "b"].map(|name| Clip {
-            path: format!("/clips/{name}.mp4").into(),
+            source: ClipSource::File(format!("/clips/{name}.mp4").into()),
             duration: Duration::from_secs(30),
         });
         let pool = ClipPool {

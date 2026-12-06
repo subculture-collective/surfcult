@@ -119,12 +119,15 @@ Inside `surfcult run`, the admin can change a channel's settings in `channels.to
     "breaks": {"every": "11m", "length": "2m", "pool": "ads-90s", "pad": null},
     "filler": "filler"
   },
-  "pools": ["tune-in", "ads-90s", "filler", "anthem"],
+  "pools": [
+    {"name": "tune-in", "kind": "filler", "source": "/var/lib/surfcult/clips/tune-in"},
+    {"name": "ads-90s", "kind": "commercial", "source": "Jellyfin Interstitials/commercials-90s"}
+  ],
   "source_kinds": ["jellyfin_library", "jellyfin_collection", "jellyfin_tag", "jellyfin_genre", "jellyfin_series"]
 }
 ```
 
-`settings` holds the channel's keys as the file writes them. `source` and `mode` are `null` for a `blocks` or `weighted` channel: the admin does not edit those sources. `grid`, `breaks`, `filler` and `breaks.pad` are `null` when the file leaves them out. `pools` names the interstitial pools, for `breaks` and `filler`. A channel the file does not have gets `404`.
+`settings` holds the channel's keys as the file writes them. `source` and `mode` are `null` for a `blocks` or `weighted` channel: the admin does not edit those sources. `grid`, `breaks`, `filler` and `breaks.pad` are `null` when the file leaves them out. `pools` lists the interstitial pools, for `breaks` and `filler`: each one's name, kind, and source, its directory or `Jellyfin` and its folder. The admin shows the kind and source next to each pool's name. A channel the file does not have gets `404`.
 
 ### `PUT /channels/{number}`
 

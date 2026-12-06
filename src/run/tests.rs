@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 use super::guide::{FILL_AFTER_MS, SCROLL_EVERY_MS};
 use super::*;
-use crate::clips::{ProbeError, Prober};
+use crate::clips::{ClipSource, ProbeError, Prober};
 use crate::config::Tz;
 use crate::input::FakeInput;
 use crate::library::{
@@ -30,6 +30,11 @@ use crate::player::{
 };
 use crate::store::{LibraryEntry, Substitution};
 use crate::timeline::{Event, EventKind};
+
+/// A local clip at `path`, as the player is given it.
+fn file(path: impl Into<std::path::PathBuf>) -> ClipSource {
+    ClipSource::File(path.into())
+}
 
 const T: i64 = 1_800_000_000_000;
 const MIN: i64 = 60_000;
@@ -66,8 +71,8 @@ impl Player for TestPlayer {
     fn show_slate(&mut self, slate: Slate) -> Result<(), PlayerError> {
         self.fake.show_slate(slate)
     }
-    fn play_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.fake.play_clip(path)
+    fn play_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.fake.play_clip(clip)
     }
     fn queue_program(
         &mut self,
@@ -87,14 +92,14 @@ impl Player for TestPlayer {
         self.check(media)?;
         self.fake.play_program(media, stream, start_ms)
     }
-    fn queue_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.fake.queue_clip(path)
+    fn queue_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.fake.queue_clip(clip)
     }
-    fn loop_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.fake.loop_clip(path)
+    fn loop_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.fake.loop_clip(clip)
     }
-    fn queue_looping_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.fake.queue_looping_clip(path)
+    fn queue_looping_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.fake.queue_looping_clip(clip)
     }
     fn seek(&mut self, position_ms: u64) -> Result<(), PlayerError> {
         self.fake.seek(position_ms)
@@ -300,7 +305,14 @@ impl Rig {
         } else {
             ClipLibrary::scan(&config.pools, lengths)
         };
-        assert_eq!(clips.issues().count(), 0);
+        // A Jellyfin pool is not synced yet; every local clip is readable.
+        assert_eq!(
+            clips
+                .issues()
+                .filter(|issue| !matches!(issue.kind, crate::clips::IssueKind::Jellyfin(_)))
+                .count(),
+            0
+        );
 
         let mut store = Store::open_in_memory().unwrap();
         let entries: Vec<LibraryEntry> = [
@@ -572,7 +584,7 @@ fn a_tune_shows_static_a_tune_in_clip_the_program_at_its_live_position_and_the_b
     assert_eq!(
         live,
         [
-            Command::PlayClip(tune_in),
+            Command::PlayClip(tune_in.into()),
             queue("show", at_clip_end),
             Command::ShowBanner,
         ]
@@ -652,6 +664,58 @@ fn cut_by_a_break(rig: &mut Rig) -> Vec<Event> {
 }
 
 #[test]
+fn clips_of_a_synced_jellyfin_pool_play_and_queue_by_their_ids() {
+    let mut rig = Rig::build_with(
+        "jellyfin_collection = \"Cartoons\"",
+        false,
+        "",
+        false,
+        "[[interstitial_pool]]\nname = \"jf\"\njellyfin = \"Interstitials/ads\"",
+    );
+    let jf = |id: &str| crate::clips::JellyfinItem {
+        id: MediaId::new(id),
+        name: format!("/interstitials/ads/{id}.mp4"),
+        duration: Some(Duration::from_secs(30)),
+    };
+    let entries = rig.store.library_items().unwrap();
+    let collections = rig.store.library_collections().unwrap();
+    let folder = crate::clips::JellyfinFolder {
+        folder: "Interstitials/ads".into(),
+        problem: None,
+        items: vec![jf("jf1"), jf("jf2")],
+    };
+    rig.store
+        .replace_library_and_clips(&entries, &collections, &[folder], 0)
+        .unwrap();
+    // What the loop does when the upkeep reports a written sync.
+    rig.tv.reload_jellyfin_clips(&mut rig.store);
+    assert_eq!(rig.tv.clips.pool("jf").unwrap().clips().len(), 2);
+
+    rig.write(
+        3,
+        &[
+            program(T - 10 * MIN, T + MIN, "show", 0),
+            event(T + MIN, T + MIN + 30_000, "jf1", 0, EventKind::Break),
+            event(T + MIN + 30_000, T + 2 * MIN, "jf2", 0, EventKind::Break),
+            program(T + 2 * MIN, T + 10 * MIN, "show", 11 * MIN as u64),
+        ],
+    );
+    rig.start();
+    rig.go_live(T);
+    rig.step(T + MIN - 1);
+    rig.take();
+    rig.step(T + MIN);
+    let jellyfin = |id: &str| ClipSource::Jellyfin(MediaId::new(id));
+    assert_eq!(
+        rig.take(),
+        [
+            Command::PlayClip(jellyfin("jf1")),
+            Command::QueueClip(jellyfin("jf2"))
+        ]
+    );
+}
+
+#[test]
 fn a_program_cut_by_breaks_plays_its_segments_and_break_clips_in_order() {
     let mut rig = Rig::new();
     cut_by_a_break(&mut rig);
@@ -666,8 +730,8 @@ fn a_program_cut_by_breaks_plays_its_segments_and_break_clips_in_order() {
     assert_eq!(
         rig.take(),
         [
-            Command::PlayClip(ad1.clone().into()),
-            Command::QueueClip(ad2.clone().into())
+            Command::PlayClip(file(ad1.clone())),
+            Command::QueueClip(file(ad2.clone()))
         ]
     );
     // MPV moves on by itself: nothing at the boundary except queueing the
@@ -722,8 +786,8 @@ fn a_pad_longer_than_its_clip_loops_the_clip_until_the_next_event() {
     assert_eq!(
         rig.take(),
         [
-            Command::PlayClip(ad1.clone().into()),
-            Command::QueueLoopingClip(ad2.clone().into())
+            Command::PlayClip(file(ad1.clone())),
+            Command::QueueLoopingClip(file(ad2.clone()))
         ]
     );
     // Nothing is queued behind a looping clip: the program replaces it.
@@ -732,7 +796,7 @@ fn a_pad_longer_than_its_clip_loops_the_clip_until_the_next_event() {
     rig.step(T + 3 * MIN);
     assert_eq!(rig.take(), [play("show", 11 * MIN)]);
     rig.step(T + 10 * MIN);
-    assert_eq!(rig.take(), [Command::LoopClip(ad1.into())]);
+    assert_eq!(rig.take(), [Command::LoopClip(file(ad1))]);
     rig.step(T + 12 * MIN);
     assert_eq!(rig.take(), [play("show", 18 * MIN)]);
 }
@@ -867,7 +931,7 @@ fn a_tune_the_player_refuses_shows_the_card_and_tries_the_program_without_a_clip
     assert_eq!(
         commands[..3],
         [
-            Command::PlayClip(rig.clip("tune.mp4").into()),
+            Command::PlayClip(file(rig.clip("tune.mp4"))),
             Command::ShowStandby,
             Command::ShowStandby,
         ]
@@ -981,12 +1045,12 @@ fn an_unplayable_program_is_replaced_by_filler_and_the_next_item_plays() {
     assert_eq!(
         rig.take(),
         [
-            Command::PlayClip(filler.clone().into()),
-            Command::QueueClip(filler.clone().into())
+            Command::PlayClip(file(filler.clone())),
+            Command::QueueClip(file(filler.clone()))
         ]
     );
     rig.step(T + 2 * MIN);
-    assert_eq!(rig.take(), [Command::QueueClip(filler.clone().into())]);
+    assert_eq!(rig.take(), [Command::QueueClip(file(filler.clone()))]);
     rig.step(T + 3 * MIN);
     assert_eq!(rig.take(), []);
     rig.step(T + 3 * MIN + 30_000);
@@ -1025,7 +1089,7 @@ fn a_program_that_fails_twice_on_screen_is_replaced_by_filler() {
     rig.fake().failed();
     rig.step(T + MIN + 6_000);
     let filler = rig.clip("filler.mp4");
-    assert_eq!(rig.take(), [Command::PlayClip(filler.into())]);
+    assert_eq!(rig.take(), [Command::PlayClip(file(filler))]);
     assert_eq!(rig.store.substitutions(7).unwrap().len(), 1);
     // Reading the schedule again does not try it again.
     rig.tv.synced(
@@ -1067,7 +1131,7 @@ fn with_jellyfin_unreachable_the_slate_shows_clips_play_and_programs_come_back()
     assert_eq!(rig.take(), []);
     // The break's clip is local and plays.
     rig.step(T + 4 * MIN);
-    assert_eq!(rig.take(), [Command::PlayClip(ad1.clone().into())]);
+    assert_eq!(rig.take(), [Command::PlayClip(file(ad1.clone()))]);
     rig.step(T + 4 * MIN + 30_000);
     assert_eq!(
         rig.take(),
@@ -2121,11 +2185,10 @@ fn upkeep_picks_up_clips_added_to_a_pool_while_running() {
             .clips()
             .iter()
             .map(|clip| {
-                clip.path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
+                let ClipSource::File(path) = &clip.source else {
+                    panic!("a local clip");
+                };
+                path.file_name().unwrap().to_string_lossy().into_owned()
             })
             .collect()
     };
@@ -2162,7 +2225,10 @@ fn clips_probed_in_the_background_reach_the_tuner_and_the_store() {
     rig.press(Key::Next, at);
     let live = rig.go_live(at);
     let tune_in = Path::new(&rig.clip("tune.mp4")).to_path_buf();
-    assert!(live.contains(&Command::PlayClip(tune_in)), "{live:?}");
+    assert!(
+        live.contains(&Command::PlayClip(tune_in.into())),
+        "{live:?}"
+    );
 }
 
 #[test]
@@ -2314,7 +2380,7 @@ fn a_cover_channel_shows_the_card_for_each_song_and_hides_it_for_a_break() {
     rig.step(T + MIN);
     let at_break = rig.take();
     assert!(
-        at_break.contains(&Command::PlayClip(ad1.into())),
+        at_break.contains(&Command::PlayClip(file(ad1))),
         "{at_break:?}"
     );
     assert_eq!(

@@ -7,10 +7,11 @@
 //!    with its small writes [deferred](Store::defer_busy_writes) while the
 //!    upkeep thread holds the lock;
 //! 2. list the clip pools, taking durations from the store's probe cache
-//!    and probing new or changed files on two background threads;
+//!    and probing new or changed files on two background threads, and give
+//!    the Jellyfin pools the clips the last sync stored;
 //! 3. read the Jellyfin settings from the environment and start the sync
-//!    worker, which fetches the library at once and then every
-//!    `SURFCULT_SYNC_MINUTES` (15);
+//!    worker, which fetches the library and the Jellyfin pools' folders at
+//!    once and then every `SURFCULT_SYNC_MINUTES` (15);
 //! 4. start the schedule upkeep thread (`UpkeepThread`) with a second
 //!    connection to the database; it writes each fetched library and keeps
 //!    the schedules;
@@ -34,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::upkeep::UpkeepThread;
 use super::{DEFAULT_STREAMLINK, JellyfinCovers, Settings, Tv, clock_trusted, jellyfin_streams};
-use crate::clips::{ClipLibrary, FfprobeProber};
+use crate::clips::{ClipLibrary, FfprobeProber, jellyfin_folders};
 use crate::config::{Config, Offline, Plan};
 use crate::input::{self, EvdevInput};
 use crate::jellyfin::{ApiKey, JellyfinClient, JellyfinConfig, SyncWorker};
@@ -87,9 +88,17 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
         eprintln!("surfcult: {e}; probing every clip again");
         Vec::new()
     });
-    let clips = ClipLibrary::start(&config.pools, FfprobeProber::new(), known, PROBE_WORKERS);
+    let mut clips = ClipLibrary::start(&config.pools, FfprobeProber::new(), known, PROBE_WORKERS);
+    let folders = jellyfin_folders(&config.pools);
+    if !folders.is_empty() {
+        match store.jellyfin_clips() {
+            Ok(synced) => clips.set_jellyfin(synced),
+            Err(e) => eprintln!("surfcult: {e}; the Jellyfin pools wait for the next sync"),
+        }
+    }
 
-    let worker = SyncWorker::spawn(JellyfinClient::new(jellyfin.clone()), sync_every)
+    let client = JellyfinClient::new(jellyfin.clone()).with_clip_folders(folders);
+    let worker = SyncWorker::spawn(client, sync_every)
         .map_err(|e| format!("cannot start the sync thread: {e}"))?;
     let upkeep = UpkeepThread::spawn(open()?, &config, Some(worker), Box::new(clock_trusted))
         .map_err(|e| format!("cannot start the schedule upkeep thread: {e}"))?;
@@ -106,7 +115,9 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
         mpv.output_args
             .push(format!("--audio-device={}", device.trim()));
     }
-    let player = MpvPlayer::start(mpv).map_err(|e| e.to_string())?;
+    let player = MpvPlayer::start(mpv)
+        .map_err(|e| e.to_string())?
+        .with_jellyfin(&jellyfin.base_url, jellyfin.key.authorization_header());
 
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [

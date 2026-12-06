@@ -2324,3 +2324,161 @@ fn sync_cost_of_a_music_library() {
         bytes / 1024
     );
 }
+
+// ---- clip folders --------------------------------------------------------
+
+const CLIPS_LIBRARY: &str = "c11b0000000000000000000000000001";
+const ADS_FOLDER: &str = "c11b0000000000000000000000000002";
+
+fn clip_video(id: &str, name: &str, ticks: Option<i64>) -> Value {
+    json!({
+        "Id": id,
+        "Name": name,
+        "Type": "Video",
+        "Path": format!("/interstitials/commercials-90s/{name}.mp4"),
+        "RunTimeTicks": ticks,
+    })
+}
+
+/// The fixtures, plus a Home Videos library `Interstitials` whose folder
+/// `commercials-90s` holds three videos, one without a length yet, served
+/// `cap` items per page.
+fn with_clip_folders(cap: usize) -> Arc<FakeHttp> {
+    FakeHttp::new(move |path| {
+        if path.starts_with("/Library/MediaFolders?") {
+            let mut folders: Value = serde_json::from_str(MEDIA_FOLDERS).unwrap();
+            let items = folders["Items"].as_array_mut().unwrap();
+            items.push(json!({
+                "Name": "Interstitials",
+                "Id": CLIPS_LIBRARY,
+                "Type": "CollectionFolder",
+                "CollectionType": "homevideos",
+                "IsFolder": true
+            }));
+            return Ok(page(items, path, cap));
+        }
+        let videos = || {
+            vec![
+                clip_video("a1", "Alpha", Some(300_000_000)),
+                clip_video("b2", "Bravo", None),
+                clip_video("c3", "Charlie", Some(150_000_000)),
+            ]
+        };
+        match (param(path, "ParentId"), param(path, "IncludeItemTypes")) {
+            (Some(CLIPS_LIBRARY), _) if param(path, "IsFolder") == Some("true") => {
+                let folders = [
+                    json!({ "Id": "f0", "Name": "commercials-90s", "Type": "Video", "IsFolder": false }),
+                    json!({ "Id": ADS_FOLDER, "Name": "commercials-90s", "Type": "Folder", "IsFolder": true }),
+                    json!({ "Id": "f2", "Name": "trailers", "Type": "Folder", "IsFolder": true }),
+                ];
+                Ok(page(&folders, path, cap))
+            }
+            (Some(CLIPS_LIBRARY | ADS_FOLDER), Some("Video")) => Ok(page(&videos(), path, cap)),
+            (Some(CLIPS_LIBRARY), _) => Ok(page(&[], path, cap)),
+            _ => serve_fixtures(path, cap, ITEMS),
+        }
+    })
+}
+
+#[test]
+fn a_sync_lists_each_clip_folder_found_by_name_page_by_page() {
+    let http = with_clip_folders(2);
+    let mut store = Store::open_in_memory().unwrap();
+    let client = client(&http).with_clip_folders(vec!["Interstitials/commercials-90s".into()]);
+    sync(&client, &mut store, SYNCED_AT).unwrap();
+    assert!(
+        !store.library_items().unwrap().is_empty(),
+        "the library is synced as before"
+    );
+
+    let folders = store.jellyfin_clips().unwrap();
+    assert_eq!(folders.len(), 1);
+    let ads = &folders[0];
+    assert_eq!(ads.folder, "Interstitials/commercials-90s");
+    assert_eq!(ads.problem, None);
+    let items: Vec<(&str, Option<Duration>)> = ads
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item.duration))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("a1", Some(Duration::from_secs(30))),
+            ("b2", None),
+            ("c3", Some(Duration::from_secs(15)))
+        ]
+    );
+    assert_eq!(
+        ads.items[1].name,
+        "/interstitials/commercials-90s/Bravo.mp4"
+    );
+
+    let paths = http.paths();
+    let listed: Vec<&String> = paths
+        .iter()
+        .filter(|path| path.contains(&format!("ParentId={ADS_FOLDER}")))
+        .collect();
+    assert_eq!(listed.len(), 2, "three videos at two a page: {listed:?}");
+    assert!(listed.iter().all(|path| path.contains("Recursive=true")
+        && path.contains("IncludeItemTypes=Video")
+        && path.contains("Fields=Path")));
+    assert!(paths.iter().all(|path| !path.contains(SENTINEL)));
+}
+
+#[test]
+fn a_missing_library_or_folder_is_reported_and_the_sync_goes_on() {
+    let http = with_clip_folders(500);
+    let mut store = Store::open_in_memory().unwrap();
+    let client = client(&http).with_clip_folders(vec![
+        "Nope/commercials-90s".into(),
+        "Interstitials/nope".into(),
+        "Interstitials".into(),
+    ]);
+    sync(&client, &mut store, SYNCED_AT).unwrap();
+    let folders = store.jellyfin_clips().unwrap();
+    let found: Vec<(&str, Option<&str>, usize)> = folders
+        .iter()
+        .map(|f| (f.folder.as_str(), f.problem.as_deref(), f.items.len()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Interstitials", None, 3),
+            (
+                "Interstitials/nope",
+                Some("Jellyfin has no folder \"nope\" in \"Interstitials\""),
+                0
+            ),
+            (
+                "Nope/commercials-90s",
+                Some("Jellyfin has no library named \"Nope\""),
+                0
+            ),
+        ]
+    );
+}
+
+#[test]
+fn without_clip_folders_a_sync_asks_for_no_clips_and_keeps_its_fingerprint() {
+    let http = with_clip_folders(500);
+    let plain = client(&http).fetch_library().unwrap();
+    assert!(plain.clips.is_empty());
+    assert!(
+        http.paths()
+            .iter()
+            .all(|path| !path.contains("IncludeItemTypes=Video"))
+    );
+
+    let with_clips = client(&http)
+        .with_clip_folders(vec!["Interstitials/commercials-90s".into()])
+        .fetch_library()
+        .unwrap();
+    assert_eq!(with_clips.entries, plain.entries);
+    assert_ne!(with_clips.fingerprint(), plain.fingerprint());
+    // An empty clip list adds nothing to the hash.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&plain.entries, &mut hasher);
+    std::hash::Hash::hash(&plain.collections, &mut hasher);
+    assert_eq!(plain.fingerprint(), std::hash::Hasher::finish(&hasher));
+}

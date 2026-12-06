@@ -62,6 +62,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "clip_probes",
         sql: include_str!("../../migrations/0010_clip_probes.sql"),
     },
+    Migration {
+        version: 11,
+        name: "jellyfin_clips",
+        sql: include_str!("../../migrations/0011_jellyfin_clips.sql"),
+    },
 ];
 
 /// Applies the migrations the database has not seen yet. Each one runs in its

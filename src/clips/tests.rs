@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use super::pool::confine;
 use super::probe::parse_seconds;
 use super::*;
-use crate::config::InterstitialPool;
+use crate::config::{InterstitialPool, PoolSource};
 
 /// Answers by file name and records every path it was asked about. A name it
 /// does not know fails like a file ffprobe cannot read.
@@ -61,7 +61,7 @@ impl Prober for Arc<FakeProber> {
 fn pool(name: &str, dir: &Path) -> InterstitialPool {
     InterstitialPool {
         name: name.to_string(),
-        path: dir.to_path_buf(),
+        source: PoolSource::Dir(dir.to_path_buf()),
         rotation: Default::default(),
         kind: crate::config::ClipKind::Filler,
         repeat_after: None,
@@ -77,7 +77,10 @@ fn touch(dir: &Path, name: &str, contents: &str) -> PathBuf {
 fn names(pool: &Pool) -> Vec<String> {
     pool.clips()
         .iter()
-        .map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned())
+        .map(|c| match &c.source {
+            ClipSource::File(path) => path.file_name().unwrap().to_string_lossy().into_owned(),
+            ClipSource::Jellyfin(id) => id.to_string(),
+        })
         .collect()
 }
 
@@ -104,7 +107,7 @@ fn a_pool_lists_its_clips_with_durations_sorted_by_name() {
     assert_eq!(ads.total_duration(), Duration::from_millis(60_500));
     assert_eq!(library.issues().count(), 0);
     assert_eq!(ads.name(), "ads");
-    assert_eq!(ads.dir(), dir.path());
+    assert_eq!(ads.dir(), Some(dir.path()));
 }
 
 #[test]
@@ -468,7 +471,7 @@ mod symlinks {
                 .unwrap()
                 .clips()
                 .iter()
-                .all(|c| c.path == canonical)
+                .all(|c| c.source == ClipSource::File(canonical.clone()))
         );
     }
 }
@@ -779,4 +782,95 @@ fn start_with_every_clip_cached_probes_nothing_and_fills_the_pools() {
     eprintln!("start with 2000 cached clips took {took:?}");
     assert_eq!(library.pool("ads").unwrap().clips().len(), 2000);
     assert!(prober.calls().is_empty());
+}
+
+fn jellyfin_pool(name: &str, folder: &str) -> InterstitialPool {
+    InterstitialPool {
+        source: PoolSource::Jellyfin(folder.to_string()),
+        ..pool(name, Path::new("/unused"))
+    }
+}
+
+fn item(id: &str, seconds: Option<u64>) -> JellyfinItem {
+    JellyfinItem {
+        id: crate::library::MediaId::new(id),
+        name: format!("/interstitials/ads/{id}.mp4"),
+        duration: seconds.map(secs),
+    }
+}
+
+#[test]
+fn a_jellyfin_pool_takes_the_lengths_the_last_sync_found_and_is_never_probed() {
+    let dir = TempDir::new().unwrap();
+    touch(dir.path(), "local.mp4", "x");
+    let prober = Arc::new(FakeProber::default());
+    prober.set("local.mp4", 5.0);
+    let pools = [
+        pool("local", dir.path()),
+        jellyfin_pool("ads", "Interstitials/ads"),
+    ];
+    let mut library = ClipLibrary::scan(&pools, prober.clone());
+
+    // Before a sync is read, the pool is empty and says why.
+    let ads = library.pool("ads").unwrap();
+    assert!(ads.clips().is_empty());
+    assert_eq!(ads.dir(), None);
+    assert_eq!(
+        ads.issues()[0].to_string(),
+        "ads: Interstitials/ads: not synced from Jellyfin yet"
+    );
+
+    library.set_jellyfin(vec![JellyfinFolder {
+        folder: "Interstitials/ads".into(),
+        problem: None,
+        items: vec![item("b2", Some(30)), item("a1", None), item("c3", Some(15))],
+    }]);
+    let ads = library.pool("ads").unwrap();
+    assert_eq!(names(ads), ["b2", "c3"], "Jellyfin's order is kept");
+    assert_eq!(ads.total_duration(), secs(45));
+    assert_eq!(
+        ads.issues()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["ads: /interstitials/ads/a1.mp4: Jellyfin has no length for it yet"]
+    );
+
+    // A rescan reads the local directory only and keeps the Jellyfin clips.
+    prober.reset_calls();
+    library.rescan();
+    assert_eq!(names(library.pool("ads").unwrap()), ["b2", "c3"]);
+    assert_eq!(names(library.pool("local").unwrap()), ["local.mp4"]);
+    assert!(prober.calls().is_empty());
+    assert!(library.confine(Path::new("/unused/x.mp4")).is_err());
+}
+
+#[test]
+fn a_jellyfin_folder_that_was_not_found_gives_an_empty_pool_and_an_issue() {
+    let mut library = ClipLibrary::scan(
+        &[jellyfin_pool("ads", "Interstitials/ads")],
+        FakeProber::default(),
+    );
+    library.set_jellyfin(vec![JellyfinFolder {
+        folder: "Interstitials/ads".into(),
+        problem: Some("Jellyfin has no folder \"ads\" in \"Interstitials\"".into()),
+        items: Vec::new(),
+    }]);
+    let ads = library.pool("ads").unwrap();
+    assert!(ads.clips().is_empty());
+    assert_eq!(ads.issues().len(), 1);
+    assert!(matches!(ads.issues()[0].kind, IssueKind::Jellyfin(_)));
+}
+
+#[test]
+fn each_jellyfin_folder_is_listed_once() {
+    let pools = [
+        jellyfin_pool("ads", "Interstitials/ads"),
+        jellyfin_pool("more-ads", "Interstitials/ads"),
+        jellyfin_pool("trailers", "Interstitials/trailers"),
+    ];
+    assert_eq!(
+        jellyfin_folders(&pools),
+        ["Interstitials/ads", "Interstitials/trailers"]
+    );
 }

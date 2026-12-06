@@ -507,7 +507,7 @@ impl<P: Player> Tuner<P> {
             .take(&target.media_id, target.offset_ms)
             .map_err(|e| Reason::Player(e.to_string()))?;
         self.player
-            .play_clip(&clip.path)
+            .play_clip(&clip.source)
             .map_err(|e| Reason::Player(e.to_string()))?;
         self.player
             .queue_program(&target.media_id, &stream, target.offset_ms)

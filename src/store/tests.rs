@@ -1215,3 +1215,57 @@ fn a_store_that_does_not_defer_reports_a_lock_it_could_not_get() {
     );
     assert_eq!(store.deferred_writes(), 0);
 }
+
+fn clip_folder(folder: &str, items: &[(&str, Option<u64>)]) -> crate::clips::JellyfinFolder {
+    crate::clips::JellyfinFolder {
+        folder: folder.into(),
+        problem: None,
+        items: items
+            .iter()
+            .map(|(id, seconds)| crate::clips::JellyfinItem {
+                id: MediaId::new(*id),
+                name: format!("/interstitials/{id}.mp4"),
+                duration: seconds.map(Duration::from_secs),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn jellyfin_clips_are_replaced_with_the_library_and_read_back_by_a_new_connection() {
+    let db = TempDb::new();
+    let mut store = Store::open(db.path()).unwrap();
+    assert!(store.jellyfin_clips().unwrap().is_empty());
+    let missing = crate::clips::JellyfinFolder {
+        problem: Some("Jellyfin has no library named \"Nope\"".into()),
+        ..clip_folder("Nope/ads", &[])
+    };
+    let folders = vec![
+        clip_folder("Interstitials/ads", &[("b2", Some(30)), ("a1", None)]),
+        missing,
+    ];
+    store
+        .replace_library_and_clips(&[], &[], &folders, 1_000)
+        .unwrap();
+
+    let reader = Store::open_read_only(db.path()).unwrap();
+    let mut expected = folders.clone();
+    expected.sort_by(|a, b| a.folder.cmp(&b.folder));
+    assert_eq!(reader.jellyfin_clips().unwrap(), expected);
+    assert_eq!(
+        reader.jellyfin_clip_name(&MediaId::new("b2")).unwrap(),
+        Some("/interstitials/b2.mp4".into())
+    );
+    assert_eq!(
+        reader.jellyfin_clip_name(&MediaId::new("zz")).unwrap(),
+        None
+    );
+
+    // A library write without clips leaves them; one with clips replaces them.
+    store.replace_library(&[], &[], 2_000).unwrap();
+    assert_eq!(store.jellyfin_clips().unwrap(), expected);
+    store
+        .replace_library_and_clips(&[], &[], &[], 3_000)
+        .unwrap();
+    assert!(store.jellyfin_clips().unwrap().is_empty());
+}

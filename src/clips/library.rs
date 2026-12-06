@@ -6,9 +6,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
-use super::pool::{Clip, Issue, IssueKind, PathRefused, Pool, confine};
+use super::jellyfin::JellyfinFolder;
+use super::pool::{Clip, ClipSource, Issue, IssueKind, PathRefused, Pool, confine};
 use super::probe::{ProbeError, Prober};
-use crate::config::InterstitialPool;
+use crate::config::{InterstitialPool, PoolSource};
 
 /// What a probe said about one file, kept so an unchanged file is not probed
 /// again. A failure is kept too: a bad file stays bad until it changes.
@@ -66,19 +67,24 @@ enum Listed {
     },
 }
 
-/// The name and directory of each pool of a [`ClipLibrary`], in order.
+/// The name and directory of each pool of a [`ClipLibrary`], in order. A
+/// Jellyfin pool has no directory.
 #[derive(Debug, Clone)]
-pub struct PoolDirs(Vec<(String, PathBuf)>);
+pub struct PoolDirs(Vec<(String, Option<PathBuf>)>);
 
 impl PoolDirs {
     /// Reads every directory: the files in clip order, with their modified
     /// times and sizes, and the entries skipped before probing. This is the
-    /// part of a rescan that waits on the filesystem.
+    /// part of a rescan that waits on the filesystem. A Jellyfin pool lists
+    /// nothing.
     pub fn list(&self) -> Listing {
         Listing(
             self.0
                 .iter()
-                .map(|(name, dir)| (name.clone(), list_pool(name, dir)))
+                .map(|(name, dir)| {
+                    let listed = dir.as_deref().map(|dir| list_pool(name, dir));
+                    (name.clone(), listed.unwrap_or_default())
+                })
                 .collect(),
         )
     }
@@ -122,6 +128,9 @@ impl Drop for Background {
 pub struct ClipLibrary {
     pools: Vec<Pool>,
     listings: Vec<Vec<Listed>>,
+    /// What the last sync found in each Jellyfin folder, by the pools'
+    /// `jellyfin` value. `None` until [`ClipLibrary::set_jellyfin`].
+    jellyfin: Option<HashMap<String, JellyfinFolder>>,
     probing: Probing,
     cache: HashMap<PathBuf, CacheEntry>,
     changes: ProbeChanges,
@@ -167,9 +176,12 @@ impl ClipLibrary {
         Self {
             pools: pools
                 .iter()
-                .map(|p| Pool::new(p.name.clone(), p.path.clone(), Vec::new(), Vec::new()))
+                .map(|p| {
+                    Pool::with_source(p.name.clone(), p.source.clone(), Vec::new(), Vec::new())
+                })
                 .collect(),
             listings: vec![Vec::new(); pools.len()],
+            jellyfin: None,
             probing,
             cache: HashMap::new(),
             changes: ProbeChanges::default(),
@@ -194,9 +206,25 @@ impl ClipLibrary {
         PoolDirs(
             self.pools
                 .iter()
-                .map(|pool| (pool.name().to_string(), pool.dir().to_path_buf()))
+                .map(|pool| (pool.name().to_string(), pool.dir().map(Path::to_path_buf)))
                 .collect(),
         )
+    }
+
+    /// Makes the clips of each Jellyfin pool those of its folder in
+    /// `folders`, as the last sync found them, and forgets the folders of
+    /// the call before. Each item with a length is a clip, in the order
+    /// given; an item without one, a folder with a problem and a folder
+    /// that is not in `folders` (not synced yet) are reported as issues.
+    /// Nothing is probed. Local pools are not touched.
+    pub fn set_jellyfin(&mut self, folders: Vec<JellyfinFolder>) {
+        self.jellyfin = Some(
+            folders
+                .into_iter()
+                .map(|folder| (folder.folder.clone(), folder))
+                .collect(),
+        );
+        self.rebuild();
     }
 
     /// Takes a listing of [`dirs`](Self::dirs) as [`rescan`](Self::rescan)
@@ -332,7 +360,8 @@ impl ClipLibrary {
     pub fn confine(&self, path: &Path) -> Result<(&Pool, PathBuf), PathRefused> {
         let mut refused = PathRefused::Outside;
         for pool in &self.pools {
-            match confine(pool.dir(), path) {
+            let Some(dir) = pool.dir() else { continue };
+            match confine(dir, path) {
                 Ok(canonical) => return Ok((pool, canonical)),
                 Err(PathRefused::Outside) => {}
                 // Report a resolve error only if no pool accepts the path.
@@ -356,6 +385,11 @@ impl ClipLibrary {
     /// Builds the pools from the last listings and the cache. Reads no files.
     fn rebuild(&mut self) {
         for (pool, listing) in self.pools.iter_mut().zip(&self.listings) {
+            if let PoolSource::Jellyfin(folder) = pool.source() {
+                let (clips, issues) = jellyfin_clips(pool.name(), folder, self.jellyfin.as_ref());
+                *pool = Pool::with_source(pool.name(), pool.source().clone(), clips, issues);
+                continue;
+            }
             let mut clips = Vec::new();
             let mut issues = Vec::new();
             for listed in listing {
@@ -364,10 +398,7 @@ impl ClipLibrary {
                     Listed::File {
                         path, canonical, ..
                     } => match self.cache.get(canonical).map(|e| &e.probed) {
-                        Some(Ok(duration)) => clips.push(Clip {
-                            path: canonical.clone(),
-                            duration: *duration,
-                        }),
+                        Some(Ok(duration)) => clips.push(Clip::file(canonical.clone(), *duration)),
                         Some(Err(why)) => issues.push(Issue {
                             pool: pool.name().to_string(),
                             path: path.clone(),
@@ -378,9 +409,49 @@ impl ClipLibrary {
                     },
                 }
             }
-            *pool = Pool::new(pool.name(), pool.dir(), clips, issues);
+            *pool = Pool::with_source(pool.name(), pool.source().clone(), clips, issues);
         }
     }
+}
+
+/// The clips and issues of the pool `name`, whose Jellyfin folder is
+/// `folder`, from what the last sync found in each folder (`None`: no sync
+/// was read yet).
+fn jellyfin_clips(
+    name: &str,
+    folder: &str,
+    synced: Option<&HashMap<String, JellyfinFolder>>,
+) -> (Vec<Clip>, Vec<Issue>) {
+    let issue = |path: &str, kind: IssueKind| Issue {
+        pool: name.to_string(),
+        path: PathBuf::from(path),
+        kind,
+    };
+    let Some(found) = synced.and_then(|synced| synced.get(folder)) else {
+        let why = "not synced from Jellyfin yet".to_string();
+        return (Vec::new(), vec![issue(folder, IssueKind::Jellyfin(why))]);
+    };
+    if let Some(problem) = &found.problem {
+        return (
+            Vec::new(),
+            vec![issue(folder, IssueKind::Jellyfin(problem.clone()))],
+        );
+    }
+    let mut clips = Vec::new();
+    let mut issues = Vec::new();
+    for item in &found.items {
+        match item.duration.filter(|d| !d.is_zero()) {
+            Some(duration) => clips.push(Clip {
+                source: ClipSource::Jellyfin(item.id.clone()),
+                duration,
+            }),
+            None => issues.push(issue(
+                &item.name,
+                IssueKind::Probe("Jellyfin has no length for it yet".into()),
+            )),
+        }
+    }
+    (clips, issues)
 }
 
 /// Starts the probe workers. They stop when the job sender is dropped.

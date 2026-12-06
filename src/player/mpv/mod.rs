@@ -25,6 +25,15 @@
 //! process list. A per-entry option does not work: MPV's prefetch opens the
 //! stream without it.)
 //!
+//! # Jellyfin clips
+//!
+//! A clip from a Jellyfin pool ([`ClipSource::Jellyfin`]) plays from
+//! `<Jellyfin URL>/Videos/<id>/stream?static=true`, the file as stored, with
+//! the `Authorization` header set as for a program. Without
+//! [`MpvPlayer::with_jellyfin`] such a clip is refused. No `PlaybackInfo` is
+//! asked for: clips are short, play from the start and are never
+//! transcoded, so a clip is queued without a network round trip.
+//!
 //! A program is appended to the playlist behind the clip, with
 //! `--prefetch-playlist=yes` so MPV opens it while the clip plays. It is not
 //! preloaded paused: one MPV process cannot hold a second file paused (ADR
@@ -115,6 +124,7 @@ use super::{
     DEFAULT_GLITCH_EVERY, DEFAULT_STANDBY_FILTERS, Filter, Overlay, Picture, Player, PlayerError,
     PlayerEvent, Slate, Stream, VideoArea, standby_filters,
 };
+use crate::clips::ClipSource;
 use crate::config::Display;
 use crate::library::MediaId;
 use banner::BANNER_LAYER;
@@ -342,6 +352,15 @@ pub struct MpvPlayer {
     overlays: HashMap<u8, (i32, i32, u32, u32)>,
     /// How programs play, from [`Player::set_picture`]; kept across restarts.
     picture: Option<Picture>,
+    /// Where Jellyfin clips stream from.
+    jellyfin: Option<ClipServer>,
+}
+
+/// The Jellyfin server that Jellyfin clips stream from, and the
+/// `Authorization` header value that holds its key.
+struct ClipServer {
+    base_url: String,
+    authorization: String,
 }
 
 impl MpvPlayer {
@@ -422,9 +441,71 @@ impl MpvPlayer {
             standby_shaders,
             glitch,
             picture: None,
+            jellyfin: None,
         };
         player.launch()?;
         Ok(player)
+    }
+
+    /// This player with Jellyfin clips streamed from the server at
+    /// `base_url`, sending `authorization` (`MediaBrowser Token="..."`) as
+    /// the `Authorization` header and nowhere else.
+    pub fn with_jellyfin(mut self, base_url: &str, authorization: String) -> Self {
+        self.jellyfin = Some(ClipServer {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            authorization,
+        });
+        self
+    }
+
+    /// The stream of the Jellyfin clip `id`: the file as stored, with the
+    /// key in the `Authorization` header only.
+    fn jellyfin_clip(&self, id: &MediaId) -> Result<Stream, PlayerError> {
+        let Some(server) = &self.jellyfin else {
+            return Err(PlayerError::new(format!(
+                "cannot play the Jellyfin clip {id}: no Jellyfin server is set"
+            )));
+        };
+        if id.as_str().is_empty()
+            || !id
+                .as_str()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(PlayerError::new(format!(
+                "{id:?} is not a Jellyfin item id"
+            )));
+        }
+        let mut stream = Stream::new(format!(
+            "{}/Videos/{id}/stream?static=true",
+            server.base_url
+        ));
+        stream
+            .headers
+            .push(("Authorization".into(), server.authorization.clone()));
+        Ok(stream)
+    }
+
+    /// Plays or queues `clip`, looping with `looping`.
+    fn clip(&mut self, clip: &ClipSource, queue: bool, looping: bool) -> Result<(), PlayerError> {
+        match clip {
+            ClipSource::File(path) => self.with_session(|s| match (queue, looping) {
+                (false, false) => s.play_clip(path),
+                (false, true) => s.loop_clip(path),
+                (true, false) => s.queue_clip(path),
+                (true, true) => s.queue_looping_clip(path),
+            }),
+            ClipSource::Jellyfin(id) => {
+                let stream = self.jellyfin_clip(id)?;
+                self.with_session(|s| {
+                    if queue {
+                        s.queue_clip_stream(&stream, looping)
+                    } else {
+                        s.play_clip_stream(&stream, looping)
+                    }
+                })
+            }
+        }
     }
 
     fn launch(&mut self) -> Result<(), PlayerError> {
@@ -630,8 +711,8 @@ impl Player for MpvPlayer {
         self.show_card()
     }
 
-    fn play_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.with_session(|s| s.play_clip(path))
+    fn play_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.clip(clip, false, false)
     }
 
     fn queue_program(
@@ -652,16 +733,16 @@ impl Player for MpvPlayer {
         self.with_session(|s| s.play_program(stream, start_ms))
     }
 
-    fn queue_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.with_session(|s| s.queue_clip(path))
+    fn queue_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.clip(clip, true, false)
     }
 
-    fn loop_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.with_session(|s| s.loop_clip(path))
+    fn loop_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.clip(clip, false, true)
     }
 
-    fn queue_looping_clip(&mut self, path: &Path) -> Result<(), PlayerError> {
-        self.with_session(|s| s.queue_looping_clip(path))
+    fn queue_looping_clip(&mut self, clip: &ClipSource) -> Result<(), PlayerError> {
+        self.clip(clip, true, true)
     }
 
     fn seek(&mut self, position_ms: u64) -> Result<(), PlayerError> {
