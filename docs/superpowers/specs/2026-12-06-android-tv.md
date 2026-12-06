@@ -20,7 +20,7 @@ The target is a Fire TV television (`AFTMD001`, board `hazel`) at `10.0.0.71`, r
 
 `android/spike/` is a one-screen app built without Gradle (`build.sh`): a `SurfaceView`, libmpv and FFmpeg taken from the mpv-android `2026-09-17` armeabi-v7a release, and a Java copy of mpv-android's `MPVLib` class so its JNI library loads. It reads a URL and mpv options from `spike.txt` in its external files directory, and logs playback stats and key codes to logcat. `android/spike/ipc-probe/` is a small Rust client for mpv's IPC socket.
 
-Steady-state results after 12 seconds of warm-up, measured over 10 seconds with `vo=gpu`, `gpu-context=android` and synthetic test video:
+Steady-state results after 12 seconds of warm-up, measured over 10 seconds with `vo=gpu`, `gpu-context=android` and synthetic test video. `vo=gpu` later turned out to show black on this TV (see below), so these numbers only measure decoding and rendering; the `gpu-next` results further down are the ones that count:
 
 | Video | Options | Dropped frames | CPU (one core = 100%) |
 | --- | --- | --- | --- |
@@ -47,10 +47,22 @@ With the rebuilt FFmpeg, both sources play with the CRT shader and no dropped fr
 
 `KeyEvent.getScanCode()` gives the Linux key code, so the Rust side can keep the `[keys]` table and its `KEY_*` names. The Fire TV remote sends Up 103 (`KEY_UP`), Down 108 (`KEY_DOWN`), Left 105 (`KEY_LEFT`), Right 106 (`KEY_RIGHT`) and OK 96, which is `KEY_KPENTER`. `KEY_KPENTER` is not among the `info` defaults, so OK would do nothing until it is added there. Back, Menu and Play/Pause are still to check.
 
-#### Open problems
+#### Black screen with `vo=gpu`
 
-- `screencap` returns black while mpv plays, though it captures the home screen, so pictures must be checked on the TV. mpv's own `screenshot-to-file … window` does capture the rendered frame; it showed the test pattern, the CRT curvature and an `overlay-add` bitmap.
-- On the first run, the picture went black after about a minute while audio and decoding went on, and the compositor still showed the video layer receiving frames. mpv had picked a 10-bit surface (`RGBA_1010102`); `egl-output-format=rgba8` makes it 8-bit. Whether that fixes the black screen is not yet confirmed on the TV.
+- **Fixed:** with `vo=gpu`, the TV showed black. It showed briefly at first, then black, while decoding and audio went on and mpv's own screenshot showed a correct frame. `screencap` was black the same way, and it composites like the screen does, so it can be used as the check. With `vo=gpu-next`, `screencap` shows the picture, and it stayed up past the one-minute loop point where `vo=gpu` went black. `egl-output-format=rgba8` keeps the surface 8-bit (mpv otherwise picks `RGBA_1010102`). The test app now defaults to both. Android output flags for `MpvPlayer` must use `gpu-next`, not the Pi's `gpu`.
+
+#### Results with `gpu-next`
+
+Measured the same way as above, with the shader cache warm. The first run after install drops frames for about 15 seconds while `gpu-next` compiles its shaders; it caches them in the app's cache directory.
+
+| Video | Options | Dropped frames | CPU |
+| --- | --- | --- | --- |
+| 1080p30 H.264 | `mediacodec-copy`, `profile=fast` | 0 in 10 s | 49% |
+| 1080p30 H.264 | `mediacodec-copy`, `profile=fast`, `crt.glsl` | 0 in 60 s, across a loop | 59% |
+| 480p30 H.264 | `mediacodec-copy`, `profile=fast`, `crt.glsl` | 0 in 10 s | 37% |
+| Stand-by bars | `profile=fast`, `crt.glsl` | 0 after 100 s | 67% |
+
+`overlay-add` draws over the video under `gpu-next` too.
 
 ### What ties surfcult to the Pi
 
@@ -87,7 +99,7 @@ Local clip pools (ads, idents, filler) move to the app's external files director
 
 Each step ends in something that runs on a device.
 
-1. **Player spike.** Done for synthetic video, the static and the stand-by card (above). Left: the black-screen problem and a real Jellyfin episode.
+1. **Player spike.** Done for synthetic video, the static and the stand-by card (above). Left: a real Jellyfin episode.
 2. **Rust in the app.** Add a `cdylib` target and the JNI start function. `MpvPlayer::connect` joins an existing MPV instead of starting one; restarting MPV after a crash becomes a request to the Kotlin side. Probe with libmpv. Run the TV with remote input.
 3. **Live channels.** Choose between Twitch resolved in Rust and a remote streamlink. The ad-break card ([#136](https://github.com/subculture-collective/surfcult/pull/136)) reads streamlink's log today, so the Rust resolver would need its own ad detection from the playlist's ad markers.
 4. **Setup and packaging.** First-run screen, foreground service, launcher banner, signed release APK built in CI next to the aarch64 Pi binary.

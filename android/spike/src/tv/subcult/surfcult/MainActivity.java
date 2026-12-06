@@ -72,7 +72,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         MPVLib.create(getApplicationContext());
         set("config", "no");
-        set("vo", "gpu");
+        // vo=gpu composites as black on the Fire TV; gpu-next shows.
+        set("vo", "gpu-next");
+        set("egl-output-format", "rgba8");
         set("gpu-context", "android");
         set("opengl-es", "yes");
         set("hwdec", "mediacodec-copy");
@@ -107,7 +109,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             started = true;
             MPVLib.command(new String[] {"loadfile", url});
         } else {
-            MPVLib.setPropertyString("vo", "gpu");
+            MPVLib.setPropertyString("vo", "gpu-next");
         }
         handler.postDelayed(stats, 2000);
     }
