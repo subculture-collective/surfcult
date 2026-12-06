@@ -263,20 +263,29 @@ impl JellyfinClient {
         let mut skipped = 0;
         let mut entries: Vec<LibraryEntry> = Vec::new();
         let mut seen = HashSet::new();
-        for value in self.get_items(&format!(
-            "Recursive=true&IncludeItemTypes={PLAYABLE_TYPES}\
-             &Fields=MediaStreams,Chapters,Path,MediaSources,Tags,Genres&SortBy=SortName"
-        ))? {
-            match wire::parse_item(value) {
-                Parsed::Playable(entry) => {
-                    // Paging by name can repeat an item that shares its name with another.
-                    if seen.insert(entry.item.id.clone()) {
-                        entries.push(*entry);
+        // Parsed page by page: the raw JSON of the whole library, with its
+        // streams, sources and chapters, takes hundreds of megabytes.
+        self.for_each_page(
+            "/Items",
+            &format!(
+                "Recursive=true&IncludeItemTypes={PLAYABLE_TYPES}\
+                 &Fields=MediaStreams,Chapters,Path,MediaSources,Tags,Genres&SortBy=SortName"
+            ),
+            |page| {
+                for value in page {
+                    match wire::parse_item(value) {
+                        Parsed::Playable(entry) => {
+                            // Paging by name can repeat an item that shares its
+                            // name with another.
+                            if seen.insert(entry.item.id.clone()) {
+                                entries.push(*entry);
+                            }
+                        }
+                        Parsed::Skipped | Parsed::Invalid => skipped += 1,
                     }
                 }
-                Parsed::Skipped | Parsed::Invalid => skipped += 1,
-            }
-        }
+            },
+        )?;
 
         self.add_series_labels(&mut entries)?;
         let music = self.add_libraries(&mut entries)?;
@@ -342,18 +351,26 @@ impl JellyfinClient {
             if raw.collection_type.as_deref() == Some(MUSIC_LIBRARY) {
                 music.push((raw.id.clone(), name.clone()));
             }
-            let children = self.get_items(&format!(
-                "ParentId={}&Recursive=true&IncludeItemTypes={PLAYABLE_TYPES}&SortBy=SortName",
-                encode(&raw.id)
-            ))?;
-            for child in children {
-                let Ok(child) = serde_json::from_value::<wire::RawChild>(child) else {
-                    continue;
-                };
-                if let Some(&i) = index.get(&normalize_id(&child.id)) {
-                    extend_unique(&mut entries[i].item.libraries, std::slice::from_ref(&name));
-                }
-            }
+            self.for_each_page(
+                "/Items",
+                &format!(
+                    "ParentId={}&Recursive=true&IncludeItemTypes={PLAYABLE_TYPES}&SortBy=SortName",
+                    encode(&raw.id)
+                ),
+                |page| {
+                    for child in page {
+                        let Ok(child) = serde_json::from_value::<wire::RawChild>(child) else {
+                            continue;
+                        };
+                        if let Some(&i) = index.get(&normalize_id(&child.id)) {
+                            extend_unique(
+                                &mut entries[i].item.libraries,
+                                std::slice::from_ref(&name),
+                            );
+                        }
+                    }
+                },
+            )?;
         }
         Ok(music)
     }
