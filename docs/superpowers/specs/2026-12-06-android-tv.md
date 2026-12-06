@@ -72,7 +72,7 @@ Everything that ties surfcult to the Pi already sits behind a trait or one child
 | --- | --- | --- |
 | MPV as a child process, driven over its JSON IPC socket | `player/mpv` | libmpv inside the app (the library mpv-android builds), with `input-ipc-server` set, so `MpvPlayer` connects to the same socket instead of starting a process |
 | `/dev/input` read with `poll(2)` | `input/evdev.rs` | Key events from the Activity, passed to Rust over JNI into a new `Input` implementation; the run loop's `Wake` is signalled the same way |
-| ffprobe for clip durations | `clips/probe.rs` | Ask libmpv for `duration`, or `MediaMetadataRetriever` over JNI. The probe cache in the store is unchanged |
+| ffprobe for clip durations | `clips/probe.rs` | Commercials and trailers come from Jellyfin, which supplies their lengths ([clip pools from Jellyfin](2026-12-06-jellyfin-clip-pools.md)). The small local pools keep their lengths in the copied probe cache; a new or changed local clip needs libmpv's `duration` or `MediaMetadataRetriever` over JNI |
 | streamlink for live channels | `live/` | No Python on Android. Either resolve Twitch's HLS playlist in Rust (an access token from Twitch's GQL API, then the usher URL) or run streamlink on a server and point the channel at its HTTP output |
 | `timedatectl` and the timesyncd file | `run/clock.rs` | Trust the clock: Android sets it from the network before apps start. Same as `SURFCULT_CLOCK_TRUSTED=1` |
 | ALSA HDMI audio device | `SURFCULT_AUDIO_DEVICE` | MPV's `audiotrack` output, the Android default |
@@ -108,3 +108,7 @@ Each step ends in something that runs on a device.
 
 - Does the Android TV app replace the Pi, or run next to it? Two TVs would want one schedule store and one web admin, which is a bigger change than this port.
 - Is sideloading enough, or does it need a store listing? A store listing brings review rules about background work and the LAN server.
+
+## Data copied to the TV, 2026-12-06
+
+The Pi's `channels.toml` and a snapshot of its database (taken with SQLite's backup call while surfcult ran, `integrity_check` ok) are in the app's private files directory. The small clip pools (16 MB) are in `/sdcard/Android/data/tv.subcult.surfcult/files/clips`. Every stored clip path was rewritten from `/home/patrick/surfcult/clips/` to that folder: in the config, `events.media_id` (221,282 rows), `clip_probes.path` (1,955), `playback_history.media_id` (5,079) and `substitutions.replacement_id` (77). The 90s commercials and the trailers were not copied; they will come from Jellyfin's Interstitials library. Uninstalling the app deletes all of it.
