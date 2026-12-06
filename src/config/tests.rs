@@ -1251,6 +1251,18 @@ fn a_live_url_and_quality_are_checked() {
         )),
         ["channel[0].offline"]
     );
+    assert_eq!(
+        fields(&with_channel(
+            "live = \"https://example.com/live\"\noffline = \"vods\""
+        )),
+        ["channel[0].offline"]
+    );
+    assert!(
+        Config::parse(&with_channel(
+            "live = \"https://twitch.tv/x\"\noffline = \"vods\""
+        ))
+        .is_ok()
+    );
     for quality in ["", "--player=evil", "best worst"] {
         assert_eq!(
             fields(&with_channel(&format!(

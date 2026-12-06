@@ -159,6 +159,9 @@ pub enum Offline {
     Card,
     /// `hide`: Up, Down and the guide skip it. Its number still tunes it.
     Hide,
+    /// `vods`: it plays the Twitch channel's recent past broadcasts, newest
+    /// first, until the stream is live again.
+    Vods,
 }
 
 impl Plan {

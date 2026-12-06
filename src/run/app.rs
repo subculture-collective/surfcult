@@ -35,10 +35,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::upkeep::UpkeepThread;
 use super::{DEFAULT_STREAMLINK, JellyfinCovers, Settings, Tv, clock_trusted, jellyfin_streams};
 use crate::clips::{ClipLibrary, FfprobeProber};
-use crate::config::{Config, Plan};
+use crate::config::{Config, Offline, Plan};
 use crate::input::{self, EvdevInput};
 use crate::jellyfin::{ApiKey, JellyfinClient, JellyfinConfig, SyncWorker};
-use crate::live::{STATUS_EVERY, StatusWorker, StreamlinkFeeds};
+use crate::live::{STATUS_EVERY, StatusWorker, StreamlinkFeeds, VodWorker};
 use crate::paint::Crt;
 use crate::player::mpv::{MpvConfig, MpvPlayer};
 use crate::server::{self, Control, ServerSettings, TvStatus};
@@ -142,6 +142,15 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
             _ => None,
         })
         .collect();
+    let plays_vods = config.channels.iter().any(|c| {
+        matches!(
+            c.plan,
+            Plan::Live {
+                offline: Offline::Vods,
+                ..
+            }
+        )
+    });
     let mut tv = Tv::new(
         config,
         player,
@@ -158,6 +167,9 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_STREAMLINK.to_string());
     tv.set_feeds(Box::new(StreamlinkFeeds::new(streamlink.clone())));
+    if plays_vods {
+        tv.set_vods(Box::new(VodWorker::start(streamlink.clone())));
+    }
     if !live_channels.is_empty() {
         tv.set_statuses(Box::new(StatusWorker::start(
             streamlink,

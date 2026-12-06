@@ -19,9 +19,14 @@
 //!
 //! A new feed after a stream ends finds the channel offline or live again,
 //! so a stream that broke off comes back by itself.
+//!
+//! With `offline = "vods"`, the OFF AIR card asks [`LiveVods`] for the
+//! channel's most recent past broadcast and plays it behind the tune-in
+//! clip, then the next older one, wrapping after [`VODS_KEPT`]. The stream
+//! replaces it as soon as the feed finds it live.
 
 use crate::library::MediaId;
-use crate::live::{Feed, LiveFeeds};
+use crate::live::{Feed, LiveFeeds, LiveVods, VODS_KEPT, Vod};
 use crate::player::{Player, PlayerEvent, Slate, Stream};
 use crate::tuner::Tuner;
 
@@ -45,6 +50,10 @@ enum Phase {
     OffAir,
     /// The ad break card, until the stream plays again at this time.
     AdBreak { until_ms: i64 },
+    /// The tune-in clip or a past broadcast's start-up.
+    VodStarting,
+    /// A past broadcast is on screen.
+    VodPlaying,
 }
 
 pub(super) struct Live {
@@ -60,14 +69,28 @@ pub(super) struct Live {
     stream: Option<Stream>,
     /// When the stream last came back from an ad break.
     resumed_ms: Option<i64>,
+    /// The Twitch login whose past broadcasts play while offline, when the
+    /// channel has `offline = "vods"`.
+    vods_login: Option<String>,
+    /// Which past broadcast plays next, 0 for the most recent.
+    vod_index: usize,
+    /// Whether an answer from [`LiveVods`] is awaited.
+    vod_wanted: bool,
+    /// When past broadcasts are asked for again after none could be had.
+    vod_retry_ms: Option<i64>,
+    /// The title of the past broadcast on screen.
+    vod_title: String,
 }
 
 impl Live {
     /// Tunes live channel `channel`: static, and its feed starts.
+    /// `vods_login` is the Twitch channel whose past broadcasts play while
+    /// it is offline, if any.
     pub(super) fn tune(
         channel: u32,
         url: &str,
         quality: &str,
+        vods_login: Option<&str>,
         feeds: &mut dyn LiveFeeds,
         player: &mut impl Player,
     ) -> Self {
@@ -82,6 +105,11 @@ impl Live {
             logged: None,
             stream: None,
             resumed_ms: None,
+            vods_login: vods_login.map(str::to_string),
+            vod_index: 0,
+            vod_wanted: false,
+            vod_retry_ms: None,
+            vod_title: String::new(),
         }
     }
 
@@ -90,15 +118,22 @@ impl Live {
         self.phase == Phase::OffAir
     }
 
+    /// The title of the past broadcast on screen, if one is.
+    pub(super) fn rerun(&self) -> Option<&str> {
+        matches!(self.phase, Phase::VodStarting | Phase::VodPlaying).then_some(&*self.vod_title)
+    }
+
     /// Follows the feed at `now_ms`. Returns `true` when the screen has just
     /// landed on the stream's start-up or the OFF AIR card from static.
     pub(super) fn step<P: Player>(
         &mut self,
         now_ms: i64,
         feeds: &mut dyn LiveFeeds,
+        vods: &mut dyn LiveVods,
         tuner: &mut Tuner<P>,
         live_start_ms: u64,
     ) -> bool {
+        self.follow_vods(now_ms, vods, tuner, live_start_ms);
         if self.retry_ms.is_some_and(|at| now_ms >= at) {
             self.retry_ms = None;
             self.restart(feeds);
@@ -125,7 +160,10 @@ impl Live {
             return false;
         }
         match (self.phase, feeds.poll()) {
-            (Phase::Static | Phase::OffAir, Feed::Live(stream)) => {
+            (
+                Phase::Static | Phase::OffAir | Phase::VodStarting | Phase::VodPlaying,
+                Feed::Live(stream),
+            ) => {
                 self.logged = None;
                 self.play(&stream, tuner, live_start_ms);
                 false
@@ -140,7 +178,11 @@ impl Live {
                     self.logged = Some(why);
                 }
                 self.retry_ms = Some(now_ms.saturating_add(RETRY_MS));
-                if phase == Phase::OffAir {
+                // The card or a past broadcast stays.
+                if matches!(
+                    phase,
+                    Phase::OffAir | Phase::VodStarting | Phase::VodPlaying
+                ) {
                     return false;
                 }
                 // A failure while the stream plays also ends the stream.
@@ -163,6 +205,19 @@ impl Live {
             (PlayerEvent::ProgramStarted { .. }, Phase::Starting) => {
                 self.phase = Phase::Playing;
                 true
+            }
+            (PlayerEvent::ProgramStarted { .. }, Phase::VodStarting) => {
+                self.phase = Phase::VodPlaying;
+                true
+            }
+            (
+                PlayerEvent::ProgramEnded | PlayerEvent::Failed,
+                Phase::VodStarting | Phase::VodPlaying,
+            ) => {
+                // The card until the next older one is ready.
+                self.vod_index = (self.vod_index + 1) % VODS_KEPT;
+                self.show_off_air(player);
+                false
             }
             (PlayerEvent::ProgramEnded | PlayerEvent::Failed, Phase::Starting | Phase::Playing) => {
                 eprintln!("surfcult: channel {}: the stream ended", self.channel);
@@ -201,6 +256,68 @@ impl Live {
                     self.channel
                 );
                 self.show_off_air(player);
+            }
+        }
+    }
+
+    /// Asks for a past broadcast while the OFF AIR card shows, and plays
+    /// the one that comes.
+    fn follow_vods<P: Player>(
+        &mut self,
+        now_ms: i64,
+        vods: &mut dyn LiveVods,
+        tuner: &mut Tuner<P>,
+        live_start_ms: u64,
+    ) {
+        let Some(login) = self.vods_login.clone() else {
+            return;
+        };
+        while let Some(answer) = vods.take() {
+            if answer.channel != self.channel || answer.index != self.vod_index {
+                continue;
+            }
+            self.vod_wanted = false;
+            match answer.vod {
+                Some(vod) if self.phase == Phase::OffAir => {
+                    self.play_vod(&vod, tuner, live_start_ms);
+                }
+                // The stream came back first.
+                Some(_) => {}
+                // Past the oldest: start again from the newest.
+                None if self.vod_index > 0 => self.vod_index = 0,
+                None => self.vod_retry_ms = Some(now_ms.saturating_add(RETRY_MS)),
+            }
+        }
+        if self.vod_retry_ms.is_some_and(|at| now_ms >= at) {
+            self.vod_retry_ms = None;
+        }
+        if self.phase == Phase::OffAir && !self.vod_wanted && self.vod_retry_ms.is_none() {
+            vods.want(self.channel, &login, &self.quality, self.vod_index);
+            self.vod_wanted = true;
+        }
+    }
+
+    fn play_vod<P: Player>(&mut self, vod: &Vod, tuner: &mut Tuner<P>, live_start_ms: u64) {
+        let clip = tuner.tune_in_clip(live_start_ms).map(|c| c.path.clone());
+        let media = MediaId::new(format!("vod-{}-{}", self.channel, self.vod_index));
+        let player = tuner.player_mut();
+        let played = match &clip {
+            Some(path) => player
+                .play_clip(path)
+                .and_then(|()| player.queue_program(&media, &vod.stream, 0)),
+            None => player.play_program(&media, &vod.stream, 0),
+        };
+        match played {
+            Ok(()) => {
+                self.vod_title.clone_from(&vod.title);
+                self.phase = Phase::VodStarting;
+            }
+            Err(e) => {
+                eprintln!(
+                    "surfcult: channel {}: cannot play a past broadcast: {e}",
+                    self.channel
+                );
+                self.vod_index = (self.vod_index + 1) % VODS_KEPT;
             }
         }
     }

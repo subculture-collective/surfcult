@@ -32,7 +32,9 @@ use std::thread;
 use crate::player::Stream;
 
 mod status;
+mod vods;
 pub use status::{FakeStatuses, LiveStatus, LiveStatuses, NoStatuses, STATUS_EVERY, StatusWorker};
+pub use vods::{FakeVods, LiveVods, NoVods, VODS_KEPT, Vod, VodAnswer, VodWorker, twitch_login};
 
 /// How often streamlink checks again for an offline channel's stream, in
 /// seconds.

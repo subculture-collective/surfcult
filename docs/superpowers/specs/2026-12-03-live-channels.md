@@ -16,7 +16,7 @@ number = 40
 name = "LOFI"
 live = "https://twitch.tv/lofigirl"
 quality = "1080p,720p,best"   # optional; streamlink's stream list, default "best"
-offline = "hide"              # optional; "card" (default) or "hide"
+offline = "hide"              # optional; "card" (default), "hide" or "vods"
 ```
 
 `offline = "hide"` leaves the channel out of Up, Down and the guide while the status worker last found it offline. Its number still tunes it, to the OFF AIR card.
@@ -93,6 +93,6 @@ Each step is one pull request.
 ## Later
 
 - ~~Hide a live channel while it is offline~~: built as `offline = "hide"`.
-- Play the channel's recent VODs while it is offline. Listing them needs the Twitch API or `yt-dlp`.
+- ~~Play the channel's recent VODs while it is offline~~: built as `offline = "vods"`. The list comes from Twitch's GraphQL endpoint with the web player's public client ID, as streamlink does; Debian 13's `yt-dlp` (2025.04.30) returned no entries, so it was not used.
 - A Twitch OAuth token for subscribers and Turbo (no ads). It goes in a streamlink config file with mode 600, never on a command line.
 - ~~A slate during Twitch ads in place of a frozen picture~~: built as the WE'LL BE RIGHT BACK card. Not yet seen during a real ad: none came up in 4 minutes on two live channels on 2026-12-03, so it follows streamlink 7.3.0's twitch plugin source.

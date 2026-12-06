@@ -161,10 +161,7 @@ fn parse(json: &str) -> Option<LiveStatus> {
         value
             .pointer(&format!("/metadata/{key}"))
             .and_then(Value::as_str)
-            .map(|s| {
-                let drawable: String = s.chars().filter(|c| !is_emoji(*c)).collect();
-                drawable.split_whitespace().collect::<Vec<_>>().join(" ")
-            })
+            .map(drawable)
             .unwrap_or_default()
     };
     Some(LiveStatus {
@@ -173,6 +170,13 @@ fn parse(json: &str) -> Option<LiveStatus> {
         author: text("author"),
         category: text("category"),
     })
+}
+
+/// `text` without emoji and with its spaces collapsed, as the banner's and
+/// the guide's fonts can draw it.
+pub(super) fn drawable(text: &str) -> String {
+    let kept: String = text.chars().filter(|c| !is_emoji(*c)).collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether `c` is an emoji or one of its joiners and selectors, which the
