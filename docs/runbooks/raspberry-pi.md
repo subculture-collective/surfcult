@@ -52,6 +52,7 @@ If the login is refused with "Permission denied (publickey)", the user or key is
 - `patrick` is in the `video`, `render` and `input` groups, so MPV can use the display and the remote without a desktop session.
 - The journal is kept across reboots, at most 64 MB, through `/etc/systemd/journald.conf.d/50-surfcult-persistent.conf` (added 2026-12-03, after a freeze whose logs were lost). Raspberry Pi OS keeps it in memory by default to spare the SD card. Read the boot before a freeze with `journalctl -b -1`. Undo: remove the file and `/var/log/journal`, then `sudo systemctl restart systemd-journald`.
 - streamlink 7.3.0 from Debian, installed 2026-12-03 for live channels (#130).
+- A Twitch login token, added 2026-12-06, in `~/.config/streamlink/config.twitch` (mode 600, owned by `patrick`) as one line, `twitch-api-header=Authorization=OAuth <token>`. Every streamlink that surfcult starts reads it. It is the `auth-token` cookie of twitch.tv. It removes ads only with Turbo or a subscription to the channel; for the channels in the config on 2026-12-06 Twitch answered `hide_ads: False`. To replace it, write the new value into the same file; to remove it, delete the file. Nothing needs a restart: each new streamlink reads the file.
 
 ## Play video the way surfcult will
 
