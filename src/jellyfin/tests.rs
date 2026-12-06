@@ -364,8 +364,27 @@ fn a_sync_reads_series_tags_genres_and_libraries() {
             && p.contains("Fields=MediaStreams,Chapters,Path,MediaSources,Tags,Genres")
     }));
     assert!(paths.iter().any(|p| {
-        p.starts_with("/Items?Recursive=true&IncludeItemTypes=Series&Fields=Tags,Genres")
+        p.starts_with("/Items?Recursive=true&IncludeItemTypes=Series")
+            && p.contains("Fields=Tags,Genres")
     }));
+    // Jellyfin lists a collection in place of its movies and series unless
+    // told not to; every recursive library listing must say so.
+    let recursive: Vec<_> = paths
+        .iter()
+        .filter(|p| {
+            param(p, "Recursive").is_some()
+                && ["Movie", "Series"]
+                    .iter()
+                    .any(|kind| param(p, "IncludeItemTypes").is_some_and(|t| t.contains(kind)))
+        })
+        .collect();
+    assert!(recursive.len() >= 3, "{recursive:?}");
+    assert!(
+        recursive
+            .iter()
+            .all(|p| param(p, "CollapseBoxSetItems") == Some("false")),
+        "{recursive:?}"
+    );
     assert!(
         paths
             .iter()
@@ -725,7 +744,7 @@ fn items_are_fetched_page_by_page() {
     let item_requests: Vec<String> = http
         .paths()
         .into_iter()
-        .filter(|path| path.contains("IncludeItemTypes=Movie,Episode,MusicVideo&Fields="))
+        .filter(|path| path.contains("Fields=MediaStreams"))
         .collect();
     let starts: Vec<_> = item_requests
         .iter()
