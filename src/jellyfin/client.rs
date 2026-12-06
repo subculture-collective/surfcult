@@ -20,6 +20,10 @@ const PAGE_SIZE: usize = 500;
 /// fetched apart, from each music library ([`JellyfinClient::add_songs`]).
 const PLAYABLE_TYPES: &str = "Movie,Episode,MusicVideo";
 
+/// Keeps Jellyfin from listing a collection in place of the movies and series
+/// in it, which it does in recursive listings when collections exist.
+const NO_COLLAPSE: &str = "CollapseBoxSetItems=false";
+
 /// The library type (`CollectionType`) whose songs the sync caches.
 const MUSIC_LIBRARY: &str = "music";
 
@@ -293,7 +297,7 @@ impl JellyfinClient {
         self.for_each_page(
             "/Items",
             &format!(
-                "Recursive=true&IncludeItemTypes={PLAYABLE_TYPES}\
+                "Recursive=true&IncludeItemTypes={PLAYABLE_TYPES}&{NO_COLLAPSE}\
                  &Fields=MediaStreams,Chapters,Path,MediaSources,Tags,Genres&SortBy=SortName"
             ),
             |page| {
@@ -426,9 +430,9 @@ impl JellyfinClient {
     /// after the episode's own and without repeating a name.
     fn add_series_labels(&self, entries: &mut [LibraryEntry]) -> Result<(), JellyfinError> {
         let mut series = HashMap::new();
-        for value in self.get_items(
-            "Recursive=true&IncludeItemTypes=Series&Fields=Tags,Genres&SortBy=SortName",
-        )? {
+        for value in self.get_items(&format!(
+            "Recursive=true&IncludeItemTypes=Series&{NO_COLLAPSE}&Fields=Tags,Genres&SortBy=SortName"
+        ))? {
             let Ok(raw) = serde_json::from_value::<wire::RawSeries>(value) else {
                 continue;
             };
@@ -476,7 +480,7 @@ impl JellyfinClient {
             self.for_each_page(
                 "/Items",
                 &format!(
-                    "ParentId={}&Recursive=true&IncludeItemTypes={PLAYABLE_TYPES}&SortBy=SortName",
+                    "ParentId={}&Recursive=true&IncludeItemTypes={PLAYABLE_TYPES}&{NO_COLLAPSE}&SortBy=SortName",
                     encode(&raw.id)
                 ),
                 |page| {
