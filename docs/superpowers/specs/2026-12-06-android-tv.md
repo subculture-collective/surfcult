@@ -1,6 +1,6 @@
 # Android TV app
 
-Status: proposal, 2026-12-06. Nothing is built. This lifts the "Pi only" scope of the [surfcult design](2026-11-22-surfcult-design.md) for one more target: an app installed on an Android TV device that does what `surfcult run` does on the Pi.
+Status: in progress, 2026-12-06. Steps 1 and 2 of the plan run on the Fire TV. This lifts the "Pi only" scope of the [surfcult design](2026-11-22-surfcult-design.md) for one more target: an app installed on an Android TV device that does what `surfcult run` does on the Pi.
 
 ## Goal
 
@@ -100,7 +100,7 @@ Local clip pools (ads, idents, filler) move to the app's external files director
 Each step ends in something that runs on a device.
 
 1. **Player spike.** Done for synthetic video, the static and the stand-by card (above). Left: a real Jellyfin episode.
-2. **Rust in the app.** Add a `cdylib` target and the JNI start function. `MpvPlayer::connect` joins an existing MPV instead of starting one; restarting MPV after a crash becomes a request to the Kotlin side. Probe with libmpv. Run the TV with remote input.
+2. **Rust in the app.** Done; see [The app](#the-app-2026-12-06). Left: probing new local clips without ffprobe.
 3. **Live channels.** Choose between Twitch resolved in Rust and a remote streamlink. The ad-break card ([#136](https://github.com/subculture-collective/surfcult/pull/136)) reads streamlink's log today, so the Rust resolver would need its own ad detection from the playlist's ad markers.
 4. **Setup and packaging.** First-run screen, foreground service, launcher banner, signed release APK built in CI next to the aarch64 Pi binary.
 
@@ -112,3 +112,22 @@ Each step ends in something that runs on a device.
 ## Data copied to the TV, 2026-12-06
 
 The Pi's `channels.toml` and a snapshot of its database (taken with SQLite's backup call while surfcult ran, `integrity_check` ok) are in the app's private files directory. The small clip pools (16 MB) are in `/sdcard/Android/data/tv.subcult.surfcult/files/clips`. Every stored clip path was rewritten from `/home/patrick/surfcult/clips/` to that folder: in the config, `events.media_id` (221,282 rows), `clip_probes.path` (1,955), `playback_history.media_id` (5,079) and `substitutions.replacement_id` (77). The 90s commercials and the trailers were not copied; they will come from Jellyfin's Interstitials library. Uninstalling the app deletes all of it.
+
+## The app, 2026-12-06
+
+`android/app/` is the app and `android/jni/` its native library, `libsurfcult_android.so`, a crate of its own so the Pi build and CI do not build it. `android/app/build.sh` builds both on Kvant (cargo-ndk, `armeabi-v7a`, API 26) and packs them with the release's libmpv and the `lavfi` FFmpeg. It is Java rather than Kotlin, built without Gradle, like the spike.
+
+- **Start.** The activity sets MPV's options (those of the spike, plus `profile=fast` and `prefetch-playlist=yes`), starts libmpv with its IPC socket at `files/run/mpv.sock` (mode 700), and once the surface exists calls `Native.run()` on a thread. That runs `run::app::run_android`: the same loop as `surfcult run`, with `MpvConfig::join_running`, so `MpvPlayer` connects to the app's MPV instead of starting one, and after a lost connection connects again. A crash of libmpv ends the whole app, so there is nothing to restart.
+- **Settings.** The config and database are `files/channels.toml` and `files/surfcult.db`. The activity sets `SURFCULT_FILES_DIR` and the `KEY=VALUE` lines of `files/surfcult.env` as environment variables before the run starts; on the Fire TV that file names the Jellyfin address and `SURFCULT_JELLYFIN_API_KEY_FILE=files/jellyfin.key`. The clock is trusted.
+- **Keys.** The activity sends each press (not releases or repeats) to `Native.key` as its scan code, or for a key without one the Linux code of its Android key code; `QueueInput` maps it with the config's `KeyMap`. Volume, mute and Home stay with Android. `KEY_KPENTER` is now an `info` default.
+- **Logs.** The library points stderr at logcat, tag `surfcult`.
+- **Leaving.** Leaving the app stops the run loop and ends the process, so a hidden TV makes no sound. Opening the app starts again.
+
+Checked on the Fire TV with the Pi's config and a copy of its database: Jellyfin episodes and movies play with the CRT shader, channel up and down, the guide and Back work from injected keys, the library sync stores 41,101 items, and the small local clip pools play from the copied probe cache.
+
+Not done yet:
+
+- **New local clips.** Android has no ffprobe, so a local clip that is not in the probe cache is skipped. The copied files had new modification times and all missed the cache until their times were set back to the Pi's (`touch -m -d` with the Pi's nanosecond times).
+- **Live channels.** No streamlink (step 3).
+- **The web admin.** Off unless `SURFCULT_API_ADDR` and a token are set in `surfcult.env`; not tried.
+- **Copying files in.** `adb exec-in` cut a 21 KB file at 20,479 bytes. Push to `/data/local/tmp` and copy with `run-as` instead.
