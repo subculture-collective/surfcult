@@ -138,7 +138,7 @@ digit_5 = ["KEY_5", "KEY_KP5", "KEY_NUMERIC_5"]
 | `channel_up` | `KEY_UP`, `KEY_CHANNELUP`, `KEY_PAGEUP` | Next channel up, wrapping from the highest number to the lowest |
 | `channel_down` | `KEY_DOWN`, `KEY_CHANNELDOWN`, `KEY_PAGEDOWN` | Next channel down, wrapping |
 | `digit_0` to `digit_9` | `KEY_0` to `KEY_9`, `KEY_KP0` to `KEY_KP9`, `KEY_NUMERIC_0` to `KEY_NUMERIC_9` | Enters a channel number, see below |
-| `info` | `KEY_OK`, `KEY_ENTER`, `KEY_INFO`, `KEY_I` | Shows the banner again |
+| `info` | `KEY_OK`, `KEY_ENTER`, `KEY_KPENTER`, `KEY_INFO`, `KEY_I` | Shows the banner again |
 | `quit` | `KEY_Q` (keyboard only) | Quits |
 | `back` | `KEY_EXIT`, `KEY_BACK`, `KEY_ESC`, `KEY_BACKSPACE` | Closes the guide; otherwise nothing yet |
 | `menu` | `KEY_MENU`, `KEY_M` | Opens and closes the Picture menu, see below |

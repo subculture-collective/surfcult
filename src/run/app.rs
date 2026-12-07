@@ -37,7 +37,7 @@ use super::upkeep::UpkeepThread;
 use super::{DEFAULT_STREAMLINK, JellyfinCovers, Settings, Tv, clock_trusted, jellyfin_streams};
 use crate::clips::{ClipLibrary, FfprobeProber, jellyfin_folders};
 use crate::config::{Config, Offline, Plan};
-use crate::input::{self, EvdevInput};
+use crate::input::{self, EvdevInput, Input, KeyMap, QueueInput, Wake};
 use crate::jellyfin::{ApiKey, JellyfinClient, JellyfinConfig, SyncWorker};
 use crate::live::{STATUS_EVERY, StatusWorker, StreamlinkFeeds, VodWorker};
 use crate::paint::Crt;
@@ -73,6 +73,69 @@ const TICK: Duration = Duration::from_millis(20);
 /// Runs the TV with the config at `config_path` and the database at
 /// `db_path` until a quit key, SIGINT or SIGTERM.
 pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
+    let mut mpv = MpvConfig::new(runtime_dir()?);
+    if let Some(device) = std::env::var(AUDIO_DEVICE_ENV)
+        .ok()
+        .filter(|device| !device.trim().is_empty())
+    {
+        // A later flag wins over the default in `PI_OUTPUT_ARGS`.
+        mpv.output_args
+            .push(format!("--audio-device={}", device.trim()));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ] {
+        signal_hook::flag::register(signal, stop.clone())
+            .map_err(|e| format!("cannot handle signal {signal}: {e}"))?;
+    }
+    let remote = |keys: KeyMap, wake: Wake| {
+        let mut remote = EvdevInput::new(keys);
+        remote.set_wake(wake);
+        remote
+    };
+    run_tv(config_path, db_path, mpv, remote, clock_trusted, &stop)
+}
+
+/// Runs the TV in the Android app until `stop` is set or a quit key. The
+/// config is `channels.toml` and the database `surfcult.db` in `files_dir`,
+/// the app's private files directory. The app runs libmpv with its IPC
+/// socket at `files_dir/run/mpv.sock`, which the player joins. Keys arrive
+/// on `codes` as Linux key codes. Android sets the clock from the network
+/// before apps start, so it is trusted.
+pub fn run_android(
+    files_dir: &Path,
+    codes: std::sync::mpsc::Receiver<u16>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let mpv = MpvConfig {
+        join_running: true,
+        ..MpvConfig::new(files_dir.join("run"))
+    };
+    let remote = |keys: KeyMap, _wake: Wake| QueueInput::new(keys, codes);
+    run_tv(
+        &files_dir.join("channels.toml"),
+        &files_dir.join("surfcult.db"),
+        mpv,
+        remote,
+        || true,
+        stop,
+    )
+}
+
+/// Runs the TV until `stop` is set or a quit key, with MPV as `mpv` says
+/// and the keys of the input `remote` makes from the config's key map. The
+/// [`Wake`] it is given ends its wait for a web admin request.
+fn run_tv<I: Input + 'static>(
+    config_path: &Path,
+    db_path: &Path,
+    mpv: MpvConfig,
+    remote: impl FnOnce(KeyMap, Wake) -> I,
+    clock: fn() -> bool,
+    stop: &AtomicBool,
+) -> Result<(), String> {
     let config = Config::load(config_path)
         .map_err(|e| format!("{}: invalid\n{e}", config_path.display()))?;
     let open = || Store::open(db_path).map_err(|e| format!("{}: {e}", db_path.display()));
@@ -100,34 +163,15 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
     let client = JellyfinClient::new(jellyfin.clone()).with_clip_folders(folders);
     let worker = SyncWorker::spawn(client, sync_every)
         .map_err(|e| format!("cannot start the sync thread: {e}"))?;
-    let upkeep = UpkeepThread::spawn(open()?, &config, Some(worker), Box::new(clock_trusted))
+    let upkeep = UpkeepThread::spawn(open()?, &config, Some(worker), Box::new(clock))
         .map_err(|e| format!("cannot start the schedule upkeep thread: {e}"))?;
     let covers = JellyfinCovers::spawn(JellyfinClient::new(jellyfin.clone()))
         .map_err(|e| format!("cannot start the cover thread: {e}"))?;
     let streams = jellyfin_streams(&jellyfin)
         .map_err(|e| format!("cannot start the stream lookup threads: {e}"))?;
-    let mut mpv = MpvConfig::new(runtime_dir()?).with_display(&config.display);
-    if let Some(device) = std::env::var(AUDIO_DEVICE_ENV)
-        .ok()
-        .filter(|device| !device.trim().is_empty())
-    {
-        // A later flag wins over the default in `PI_OUTPUT_ARGS`.
-        mpv.output_args
-            .push(format!("--audio-device={}", device.trim()));
-    }
-    let player = MpvPlayer::start(mpv)
+    let player = MpvPlayer::start(mpv.with_display(&config.display))
         .map_err(|e| e.to_string())?
         .with_jellyfin(&jellyfin.base_url, jellyfin.key.authorization_header());
-
-    let stop = Arc::new(AtomicBool::new(false));
-    for signal in [
-        signal_hook::consts::SIGINT,
-        signal_hook::consts::SIGTERM,
-        signal_hook::consts::SIGHUP,
-    ] {
-        signal_hook::flag::register(signal, stop.clone())
-            .map_err(|e| format!("cannot handle signal {signal}: {e}"))?;
-    }
 
     let (commands, admin_commands) = std::sync::mpsc::channel();
     let status = Arc::new(Mutex::new(TvStatus {
@@ -143,8 +187,7 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
     // A request ends the loop's wait, as a key press does.
     let (admin_commands, wake) = input::relay(admin_commands)
         .map_err(|e| format!("cannot start the web admin's wake thread: {e}"))?;
-    let mut remote = EvdevInput::new(config.keys.clone());
-    remote.set_wake(wake);
+    let remote = remote(config.keys.clone(), wake);
     let live_channels: Vec<(u32, String)> = config
         .channels
         .iter()
@@ -168,7 +211,7 @@ pub fn run(config_path: &Path, db_path: &Path) -> Result<(), String> {
         remote,
         clips,
         Box::new(streams),
-        Box::new(clock_trusted),
+        Box::new(clock),
         settings,
     );
     tv.set_covers(Box::new(covers));
