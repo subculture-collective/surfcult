@@ -1,0 +1,19 @@
+# The Android app's native library, libsurfcult_android.so: JNI entry points
+# around `surfcult::run::app::run_android`. Built with cargo-ndk; see
+# android/app/build.sh. Its own workspace, so the Pi build and CI do not
+# build it.
+[package]
+name = "surfcult-android"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "surfcult_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+surfcult = { path = "../.." }
+
+[workspace]

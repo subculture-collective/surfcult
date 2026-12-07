@@ -220,6 +220,11 @@ type FilterSetup = (Vec<String>, Vec<String>, Option<Glitch>);
 pub struct MpvConfig {
     /// The MPV executable.
     pub binary: PathBuf,
+    /// MPV already runs and listens on the socket in `runtime_dir`: the
+    /// Android app's libmpv. The player connects to it instead of starting
+    /// `binary`, and after a lost connection connects again. `output_args`
+    /// and the fixed flags are not used; the app sets MPV's options.
+    pub join_running: bool,
     /// A directory only this user can open (mode 700). It holds the IPC
     /// socket, the overlay bitmaps, the CRT shader and the stand-by card's
     /// subtitle file. It is created if missing; an existing
@@ -256,6 +261,7 @@ impl MpvConfig {
     pub fn new(runtime_dir: impl Into<PathBuf>) -> Self {
         Self {
             binary: PathBuf::from("mpv"),
+            join_running: false,
             runtime_dir: runtime_dir.into(),
             output_args: PI_OUTPUT_ARGS.iter().map(|a| a.to_string()).collect(),
             static_source: STATIC_SOURCE.into(),
@@ -511,6 +517,10 @@ impl MpvPlayer {
     fn launch(&mut self) -> Result<(), PlayerError> {
         self.last_start = Instant::now();
         let socket = self.config.socket();
+        if self.config.join_running {
+            let session = self.join(&socket)?;
+            return self.started(session, None);
+        }
         match fs::remove_file(&socket) {
             Err(e) if e.kind() != ErrorKind::NotFound => {
                 return Err(PlayerError::new(format!(
@@ -532,7 +542,7 @@ impl MpvPlayer {
                 ))
             })?;
         let deadline = Instant::now() + self.config.start_timeout;
-        let mut session = loop {
+        let session = loop {
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(PlayerError::new(format!("MPV exited at start: {status}")));
             }
@@ -546,11 +556,33 @@ impl MpvPlayer {
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
         };
+        self.started(session, Some(child))
+    }
+
+    /// Connects to the MPV that already listens on `socket`, waiting up to
+    /// the start timeout for it to open the socket.
+    fn join(&self, socket: &Path) -> Result<Session, PlayerError> {
+        let deadline = Instant::now() + self.config.start_timeout;
+        loop {
+            match Session::connect(socket, self.config.command_timeout) {
+                Ok(session) => return Ok(session),
+                Err(e) if Instant::now() >= deadline => {
+                    return Err(PlayerError::new(format!("cannot connect to MPV: {e}")));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    /// Sets up a new connection to MPV, started as `child` or joined.
+    fn started(&mut self, mut session: Session, child: Option<Child>) -> Result<(), PlayerError> {
         // A new MPV has no shaders: give it the global ones.
         let shaders = (self.global_shaders.clone(), self.standby_shaders.clone());
         if let Err(e) = session.use_shaders(shaders.0, shaders.1) {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Some(mut child) = child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             return Err(PlayerError::new(format!(
                 "cannot set MPV's shaders: {}",
                 e.message()
@@ -560,7 +592,7 @@ impl MpvPlayer {
             glitch.disarm();
         }
         session.set_picture(self.picture);
-        self.child = Some(child);
+        self.child = child;
         self.session = Some(session);
         self.last_ping = Instant::now();
         Ok(())
@@ -653,6 +685,10 @@ impl MpvPlayer {
     /// The watchdog's half of [`Player::poll_event`]: notices a dead or hung
     /// MPV and starts a new one when [`RESTART_DELAY`] has passed.
     fn check_alive(&mut self) -> Option<PlayerEvent> {
+        if self.config.join_running && self.session.is_some() {
+            self.check_answers();
+            return None;
+        }
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
                 Ok(None) => {
@@ -680,7 +716,10 @@ impl MpvPlayer {
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
         self.shut_down();
-        let _ = fs::remove_file(self.config.socket());
+        // A joined MPV keeps its socket.
+        if !self.config.join_running {
+            let _ = fs::remove_file(self.config.socket());
+        }
         if let Some(file) = self.config.shader_file(Filter::Crt) {
             let _ = fs::remove_file(file);
         }

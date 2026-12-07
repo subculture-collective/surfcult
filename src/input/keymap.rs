@@ -27,7 +27,7 @@ const DEFAULTS: &[(&str, Key, &[&str])] = &[
     (
         "info",
         Key::Banner,
-        &["KEY_OK", "KEY_ENTER", "KEY_INFO", "KEY_I"],
+        &["KEY_OK", "KEY_ENTER", "KEY_KPENTER", "KEY_INFO", "KEY_I"],
     ),
     (
         "back",

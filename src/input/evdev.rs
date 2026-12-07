@@ -375,6 +375,10 @@ impl Input for EvdevInput {
         self.read_devices();
         std::mem::take(&mut self.queued)
     }
+
+    fn wait(&mut self, timeout: Duration) {
+        EvdevInput::wait(self, timeout);
+    }
 }
 
 #[cfg(test)]

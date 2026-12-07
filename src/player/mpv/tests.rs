@@ -1104,6 +1104,27 @@ fn a_card_that_cannot_be_written_falls_back_to_static() {
 }
 
 #[test]
+fn a_running_mpv_is_joined_not_started() {
+    let fake = FakeMpv::new();
+    let run = fake.socket.parent().unwrap().to_path_buf();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = MpvConfig {
+        binary: run.join("no-mpv"),
+        join_running: true,
+        filters: vec![Filter::Crt],
+        ..MpvConfig::new(&run)
+    };
+    let mut player = MpvPlayer::start(config).unwrap();
+    assert_eq!(player.pid(), None);
+    let crt = run.join("crt.glsl");
+    assert_eq!(fake.commands(), [shaders(&[crt.to_str().unwrap()])]);
+    player.show_static().unwrap();
+    assert_eq!(fake.commands()[0][0], json!("loadfile"));
+    drop(player);
+    assert!(fake.socket.exists(), "the app's MPV keeps its socket");
+}
+
+#[test]
 fn a_restart_gives_the_new_mpv_the_global_shaders() {
     let (fake, binary, run) = FakeMpv::launched();
     let config = MpvConfig {

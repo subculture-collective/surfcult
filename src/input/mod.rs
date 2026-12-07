@@ -5,8 +5,10 @@
 //! remote (a device whose name contains `vc4-hdmi`) and every keyboard.
 //! [`FakeInput`] hands out keys a test pushed.
 //!
-//! The loop waits between steps in [`EvdevInput::wait`], which a key press
-//! ends at once. [`relay`] makes the messages of a channel end it too.
+//! The loop waits between steps in [`Input::wait`], which a key press
+//! ends at once. [`relay`] makes the messages of a channel end
+//! [`EvdevInput::wait`] too. [`QueueInput`] takes key codes from a channel:
+//! the Android app sends the remote's keys that way.
 //!
 //! Which Linux key codes mean which [`Key`] is the [`KeyMap`]: the `[keys]`
 //! table of `channels.toml` over defaults (see `docs/reference/run.md`).
@@ -17,14 +19,17 @@
 
 mod evdev;
 mod keymap;
+mod queue;
 mod wake;
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 pub use evdev::{
     Device, EVENT_SIZE, EvdevInput, Origin, RawEvent, key_for, parse_devices, parse_events,
 };
 pub use keymap::{KeyMap, KeyProblem, code_for};
+pub use queue::QueueInput;
 pub use wake::{Wake, relay};
 
 /// What a key press asks for.
@@ -63,6 +68,12 @@ pub trait Input {
     /// The keys pressed since the last call, oldest first. `now_ms` is the
     /// loop's clock, for an input that does something on a timer.
     fn poll(&mut self, now_ms: i64) -> Vec<Key>;
+
+    /// Waits for `timeout`, or less when a key arrives. The run loop waits
+    /// here between steps. The default just sleeps.
+    fn wait(&mut self, timeout: Duration) {
+        std::thread::sleep(timeout);
+    }
 }
 
 /// An [`Input`] for tests: it returns the keys pushed since the last poll.
